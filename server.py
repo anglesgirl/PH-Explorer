@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.6"
+APP_VERSION = "1.8.7"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -8320,7 +8320,17 @@ def probe_direct_connect(force=False):
     carrier = _resolve_carrier_label(cfg)
     matrix = []
     try:
-        _matrix_ips = [ip for ip in ips if ip in ("66.254.114.41", "66.254.114.40")] or list(ips[:2])
+        # v1.8.7: always probe BOTH verified IPs even if this run's DNS only
+        # returned one of them (v1.8.6 screenshot: custom DoH returned only
+        # .40, so .41 never entered the matrix and looked missing).
+        _matrix_ips = []
+        for _cand in ("66.254.114.41", "66.254.114.40"):
+            if _cand not in _matrix_ips:
+                _matrix_ips.append(_cand)
+        for _cand in ips:
+            if _cand not in _matrix_ips:
+                _matrix_ips.append(_cand)
+        _matrix_ips = _matrix_ips[:2]
         _tcp_ok_any = any(a.get("ok") for a in tcp_attempts)
         _rounds = _PROBE_ROUNDS if _tcp_ok_any else 1
         _run_id = f"{int(start)}-{carrier}"

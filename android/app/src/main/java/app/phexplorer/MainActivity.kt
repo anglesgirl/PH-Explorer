@@ -29,6 +29,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -511,6 +512,46 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Exception) {
                 "unknown"
+            }
+        }
+
+        @JavascriptInterface
+        fun shareDiagnosticFile(fileName: String, content: String): String {
+            // Write the diagnostics JSON to cache and open the system share
+            // sheet (ACTION_SEND, application/json) so the user can send the
+            // file straight to Telegram etc. instead of copy-pasting text
+            // that is too long. Returns "ok" / "error: ...".
+            return try {
+                val safeName = fileName.trim().ifBlank { "ph-explorer-diagnostics.json" }
+                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val dir = File(cacheDir, "diagnostics").apply { mkdirs() }
+                val outFile = File(dir, safeName)
+                outFile.writeText(content, Charsets.UTF_8)
+                val uri = FileProvider.getUriForFile(
+                    this@MainActivity,
+                    "${applicationId}.fileprovider",
+                    outFile
+                )
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/json"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, safeName)
+                    putExtra(Intent.EXTRA_TEXT, safeName)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(sendIntent, "Share diagnostics file").apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runOnUiThread {
+                    try {
+                        startActivity(chooser)
+                    } catch (e: Exception) {
+                        Toast.makeText(this@MainActivity, "Share failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                "ok"
+            } catch (e: Exception) {
+                "error: ${e.message}"
             }
         }
 

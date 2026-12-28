@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.8"
+APP_VERSION = "1.8.9"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -9343,6 +9343,19 @@ class AppHandler(BaseHTTPRequestHandler):
                 })
             except Exception as exc:
                 return self.send_json({"error": str(exc)}, status=400)
+
+        if path == "/api/net_probe":
+            # v1.8.9 fix: v1.8.8 frontend switched to POST (to carry
+            # carrier_info) but this POST branch was missing, so requests
+            # fell through to the 404 "Not found" handler and the probe
+            # failed instantly. payload was already parsed by do_POST.
+            _body = payload if isinstance(payload, dict) else {}
+            _force = bool(_body.get("force"))
+            _cinfo_in = _body.get("carrier_info") if isinstance(_body.get("carrier_info"), dict) else None
+            try:
+                return self.send_json(probe_direct_connect(force=_force, carrier_info=_cinfo_in))
+            except Exception as exc:
+                return self.send_json({"ok": False, "error": f"net_probe failed: {exc}", "endpoint": "/api/net_probe"}, status=500)
 
         if path == "/api/self_update":
             try:

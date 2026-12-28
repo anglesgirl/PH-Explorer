@@ -5157,7 +5157,7 @@
       <div class="feedback-modal-head">
         <div class="feedback-modal-title" id="appSettingsHeading">
           <span>Explorer Settings</span>
-          <span class="feedback-pill" id="settingsVerBadge">v1.8.4</span>
+          <span class="feedback-pill" id="settingsVerBadge">v1.8.5</span>
         </div>
         <button type="button" class="pbtn" id="closeAppSettingsBtn" title="Close">&times;</button>
       </div>
@@ -5373,7 +5373,7 @@
         <div class="pref-title">Updates &amp; Releases</div>
         <div class="pref-row-inline">
           <div style="font-size:12.5px; color:#d4d4df;" id="settingsUpdateStatusText">
-            Running <strong>v1.8.4</strong>
+            Running <strong>v1.8.5</strong>
           </div>
           <div style="display:flex; gap:6px; align-items:center;">
             <button type="button" class="ui-btn" id="manualCheckUpdateBtn" style="height:30px; font-size:12px;">Check for Updates</button>
@@ -5914,7 +5914,7 @@
           <span class="brand-main">PH</span>
           <span class="brand-tag">Explorer</span>
         </div>
-        <span class="drawer-ver-pill" id="drawerVerPill">v1.8.4</span>
+        <span class="drawer-ver-pill" id="drawerVerPill">v1.8.5</span>
       </div>
       <button type="button" class="pbtn" id="closeSideDrawerBtn" title="Close Menu">&times;</button>
     </div>
@@ -6067,7 +6067,7 @@
     </div>
 
     <div class="drawer-foot">
-      <span id="drawerFooterVer">PH-Explorer v1.8.4</span>
+      <span id="drawerFooterVer">PH-Explorer v1.8.5</span>
       <a href="https://github.com/Ultron20U/PH-Explorer" target="_blank" rel="noopener noreferrer" style="color:var(--accent); font-weight:600;">GitHub &nearr;</a>
     </div>
   </aside>
@@ -7693,7 +7693,7 @@
     /* ======================================================================
        v1.7.1: PREFERENCES, SIDE DRAWER, SETTINGS, HISTORY, COLLECTIONS & UPDATES
        ====================================================================== */
-    let APP_VERSION = "1.8.4";
+    let APP_VERSION = "1.8.5";
     const GITHUB_RELEASES_URL = "https://github.com/Ultron20U/PH-Explorer/releases/latest";
     const WATCH_HISTORY_KEY = "phx_watch_history";
     const SEARCH_HISTORY_KEY = "phx_search_history";
@@ -7910,7 +7910,8 @@
       const stages = data.stages || {};
       const total = typeof data.total_ms === "number" ? " · " + data.total_ms + "ms" : "";
       if (data.ok) {
-        return pheT("Direct connection OK") + " · " + (data.http_status_line || "") + (data.working_ip ? " · " + data.working_ip : "") + total;
+        const profTail = (typeof data.working_frag_profile === "number" ? " · frag#" + data.working_frag_profile : "");
+        return pheT("Direct connection OK") + " · " + (data.http_status_line || "") + (data.working_ip ? " · " + data.working_ip : "") + profTail + total;
       }
       if (data.proxy_ok) {
         const px = stages.proxy || {};

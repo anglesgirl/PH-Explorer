@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.4"
+APP_VERSION = "1.8.5"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -795,8 +795,10 @@ class _BioSocketRawIO(io.RawIOBase):
 
 class _BioDpiTlsSocket:
     """Pure-stdlib MemoryBIO TLS wrapper that splits TLS ClientHello SNI across fragmented records & TCP packets to defeat ISP DPI without a VPN."""
-    def __init__(self, raw_sock, context, server_hostname):
+    def __init__(self, raw_sock, context, server_hostname, frag_profile=None):
         self._raw = raw_sock
+        self._forced_profile = frag_profile
+        self.profile_used = None
         self._in_bio = ssl.MemoryBIO()
         self._out_bio = ssl.MemoryBIO()
         self._ssl = context.wrap_bio(self._in_bio, self._out_bio, server_hostname=server_hostname)
@@ -809,9 +811,13 @@ class _BioDpiTlsSocket:
         # reassemble the original 2ms SNI split; profiles with a 1-byte first
         # record and longer inter-segment gaps defeat reassembly while the
         # real SNI stays intact (server still sees the correct hostname).
-        with _FRAG_PROFILE_LOCK:
-            _FRAG_PROFILE_COUNTER[0] += 1
-            profile = _FRAG_PROFILE_COUNTER[0] % 4
+        if self._forced_profile is not None:
+            profile = int(self._forced_profile) % 4
+        else:
+            with _FRAG_PROFILE_LOCK:
+                _FRAG_PROFILE_COUNTER[0] += 1
+                profile = _FRAG_PROFILE_COUNTER[0] % 4
+        self.profile_used = profile
         if len(data) > 9 and data[0] == 0x16 and data[1] == 0x03:
             rec_ver = data[1:3]
             rec_len = (data[3] << 8) | data[4]
@@ -8011,19 +8017,47 @@ def probe_direct_connect(force=False):
         except Exception as exc:
             tcp_attempts.append({"ip": ip, "ok": False, "ms": int((time.time() - t0) * 1000), "error": _probe_err_text(exc)})
             continue
-        # TLS handshake with fragmented ClientHello (real SNI preserved)
-        raw_sock.settimeout(min(5.0 if idx == 0 else 3.5, max(0.5, remain() - 0.8)))
-        t0 = time.time()
+        # TLS handshake: mirror the real browsing path — try EVERY fragmentation
+        # profile in order (0..3), each on a FRESH TCP connection, same candidate-IP
+        # order (DNS .41 first, verified fallback .40 after). Real path succeeds via
+        # global-counter rotation + multi-retry in ka_fetch_bytes, so a single-profile
+        # probe misreports networks where only some profiles pass the DPI.
         tls = None
-        try:
-            tls = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, host)
-            tls_attempts.append({"ip": ip, "ok": True, "ms": int((time.time() - t0) * 1000), "error": "", "frag_profile": int(_FRAG_PROFILE_COUNTER[0] % 4)})
-        except Exception as exc:
-            tls_attempts.append({"ip": ip, "ok": False, "ms": int((time.time() - t0) * 1000), "error": _probe_err_text(exc), "frag_profile": int(_FRAG_PROFILE_COUNTER[0] % 4)})
+        tls_ok_for_ip = False
+        for _prof in range(4):
+            if remain() < 1.2:
+                break
+            if _prof > 0:
+                # Fresh TCP connection for each additional profile (previous socket was reset/closed).
+                _t_tcp0 = time.time()
+                try:
+                    raw_sock = socket.create_connection((ip, 443), timeout=min(2.5, max(0.5, remain() - 0.8)))
+                    try:
+                        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    tcp_attempts.append({"ip": ip, "ok": True, "ms": int((time.time() - _t_tcp0) * 1000), "error": "", "frag_profile": _prof})
+                except Exception as _texc:
+                    tcp_attempts.append({"ip": ip, "ok": False, "ms": int((time.time() - _t_tcp0) * 1000), "error": _probe_err_text(_texc), "frag_profile": _prof})
+                    raw_sock = None
+                    break
+            raw_sock.settimeout(min(4.0 if idx == 0 and _prof == 0 else 3.0, max(0.5, remain() - 0.8)))
+            t0 = time.time()
             try:
-                raw_sock.close()
-            except Exception:
-                pass
+                tls = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, host, frag_profile=_prof)
+                tls_attempts.append({"ip": ip, "ok": True, "ms": int((time.time() - t0) * 1000), "error": "", "frag_profile": int(getattr(tls, "profile_used", _prof))})
+                tls_ok_for_ip = True
+                break
+            except Exception as exc:
+                tls_attempts.append({"ip": ip, "ok": False, "ms": int((time.time() - t0) * 1000), "error": _probe_err_text(exc), "frag_profile": _prof})
+                tls = None
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+                raw_sock = None
+                continue
+        if not tls_ok_for_ip:
             continue
         # HTTP request over the established TLS tunnel
         t0 = time.time()
@@ -8084,6 +8118,8 @@ def probe_direct_connect(force=False):
         result["stage"] = "http"
         result["failed_stage"] = ""
         result["working_ip"] = working_ip
+        _win = next((a for a in tls_attempts if a.get("ok") and a.get("ip") == working_ip), None)
+        result["working_frag_profile"] = int(_win["frag_profile"]) if _win else None
         result["http_status_line"] = status_line
         result["error"] = ""
         result["hint"] = "Direct connection works on this network."

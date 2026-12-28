@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.10"
+APP_VERSION = "1.8.11"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -762,6 +762,20 @@ def _resolve_host_via_doh(host, timeout=5.0):
 # normal networks are unaffected; only helps if .41 alone is refused/blocked.
 _PORNHUB_FALLBACK_IPS = ["66.254.114.40"]
 
+# v1.8.11: last successful real-path connection (ip + frag/tcp method used).
+# Surfaced in diagnostics so a shared file shows whether tcp#9 actually
+# carried the homepage load. In-memory only, updated on each new connect.
+_LAST_REAL_CONNECT = {"ip": "", "method": None, "ts": 0}
+
+
+def _note_real_connect(ip, method):
+    try:
+        _LAST_REAL_CONNECT["ip"] = str(ip or "")
+        _LAST_REAL_CONNECT["method"] = method
+        _LAST_REAL_CONNECT["ts"] = int(time.time())
+    except Exception:
+        pass
+
 
 def _candidate_ips_for_host(host, port=443, timeout=4.0):
     """Ordered direct-connect candidates: DoH IPs first (when enabled), then system DNS IPs,
@@ -1041,6 +1055,8 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
         if self._resolved_ip and self._resolved_ip not in cands:
             cands.insert(0, self._resolved_ip)
         self._candidate_ips = cands
+        self._connect_ip = ""
+        self._connect_method = None
 
     def connect(self):
         if self._tunnel_host:
@@ -1063,9 +1079,17 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
             return
         candidates = self._candidate_ips or [self._resolved_ip or self.host]
         last_exc = None
-        # v1.8.6: if stats show a proven (ip, method) for this carrier, try it first
-        # (cuts the "first attempt fails" on flaky networks). Falls back to normal order.
-        _pref = _preferred_combo_for_carrier() if self._dpi_bypass else None
+        # Priority order for the first fragmented attempt (Shield on):
+        #  1. saved best_combo (frag#0-5 with >=2 measured successes)
+        #  2. telecom-only default (.40, tcp#9) from the v1.8.10 matrix
+        #  3. normal candidate order with the global frag rotation
+        # tcp#9 reuses the exact _BioDpiTlsSocket profile-9 send path the
+        # probe validated; other carriers never get it (broadcast was 0/5).
+        _pref = None
+        if self._dpi_bypass:
+            _pref = _preferred_combo_for_carrier()
+            if not _pref:
+                _pref = _telecom_tcp9_first_combo()
         if _pref and _pref[0] in candidates and isinstance(_pref[1], int) and _pref[1] >= 0:
             try:
                 _pip, _pmethod = _pref
@@ -1076,6 +1100,9 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                     pass
                 self.sock = _BioDpiTlsSocket(_praw, _SSL_CTX_DPI, self.host, frag_profile=_pmethod)
                 self._resolved_ip = _pip
+                self._connect_ip = _pip
+                self._connect_method = _pmethod
+                _note_real_connect(_pip, _pmethod)
                 return
             except Exception as _pex:
                 last_exc = _pex
@@ -1096,6 +1123,9 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                         pass
                     self.sock = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, self.host)
                     self._resolved_ip = ip
+                    self._connect_ip = ip
+                    self._connect_method = getattr(self.sock, "profile_used", None)
+                    _note_real_connect(ip, self._connect_method)
                     return
                 except ssl.SSLError as exc:
                     last_exc = exc
@@ -1128,6 +1158,9 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                     pass
                 self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
                 self._resolved_ip = ip
+                self._connect_ip = ip
+                self._connect_method = -1
+                _note_real_connect(ip, -1)
                 return
             except Exception as exc:
                 last_exc = exc
@@ -8079,6 +8112,30 @@ def _preferred_combo_for_carrier(carrier=None):
     return None
 
 
+# v1.8.11: tcp#9 (whole ClientHello sent as TCP segments, first segment up to
+# mid-SNI, 300ms gap) was the most stable method on China Telecom in the
+# v1.8.10 matrix (.40 tcp#9 3/5, cert_ok, HTTP 200) while scoring 0/5 on
+# broadcast and 0 on .41 everywhere. So the real browsing path tries
+# (.40, tcp#9) FIRST only when the current network resolves to telecom;
+# every other carrier keeps the existing order and tcp#9 is not added to
+# their rotation at all (broadcast measured 0/5, no reason to spend the
+# first attempt there). The saved best_combo (frag#0-5, >=2 successes)
+# still outranks this default when present.
+_TELECOM_TCP9_IP = "66.254.114.40"
+_TELECOM_TCP9_METHOD = 9
+
+
+def _telecom_tcp9_first_combo(carrier=None):
+    """('66.254.114.40', 9) when the resolved carrier is telecom, else None."""
+    try:
+        c = str(carrier or _resolve_carrier_label())
+        if c == "telecom":
+            return (_TELECOM_TCP9_IP, _TELECOM_TCP9_METHOD)
+    except Exception:
+        pass
+    return None
+
+
 def _probe_err_text(exc):
     """Compact 'Type: message' error text for probe stage results."""
     if exc is None:
@@ -9390,6 +9447,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     "network_label": str(cfg.get("network_label") or ""),
                     "best_combo": cfg.get("best_combo") or {},
                     "carrier": _resolve_carrier_label(cfg),
+                    "real_connect": dict(_LAST_REAL_CONNECT),
+                    "telecom_tcp9_first": _telecom_tcp9_first_combo(_resolve_carrier_label(cfg)),
                     "swr_enabled": bool(cfg.get("swr_feed_cache", True)),
                     "config": cfg,
                 })
@@ -9397,7 +9456,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 return self.send_json({"error": str(exc)}, status=400)
 
         if path == "/api/net_probe":
-            # v1.8.10 fix: v1.8.8 frontend switched to POST (to carry
+            # v1.8.9 fix: v1.8.8 frontend switched to POST (to carry
             # carrier_info) but this POST branch was missing, so requests
             # fell through to the 404 "Not found" handler and the probe
             # failed instantly. payload was already parsed by do_POST.
@@ -9593,6 +9652,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 "network_label": str(ncfg.get("network_label") or ""),
                 "best_combo": ncfg.get("best_combo") or {},
                 "carrier": _resolve_carrier_label(ncfg),
+                "real_connect": dict(_LAST_REAL_CONNECT),
+                "telecom_tcp9_first": _telecom_tcp9_first_combo(_resolve_carrier_label(ncfg)),
                 "swr_enabled": bool(ncfg.get("swr_feed_cache", True)),
                 "net_config": ncfg,
             })
@@ -9631,6 +9692,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 "system_proxy_active": bool(_get_system_proxy_opener() is not None),
                 "net_config": get_net_config(),
                 "direct_connect": (_last_net_probe() or probe_direct_connect()),
+                "real_connect": dict(_LAST_REAL_CONNECT),
+                "telecom_tcp9_first": _telecom_tcp9_first_combo(),
                 "ai_available": ai_tools_ready(),
                 "ai_modes": available_ai_modes(),
                 "recent_errors": get_recent_server_errors(),

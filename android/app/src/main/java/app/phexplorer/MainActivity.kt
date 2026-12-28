@@ -536,8 +536,7 @@ class MainActivity : AppCompatActivity() {
                 var dataTm: TelephonyManager? = null
                 var dataSubId = -1
                 try {
-                    val sm = getSystemService(SubscriptionManager::class.java)
-                    val defData = sm?.defaultDataSubscriptionId ?: -1
+                    val defData = SubscriptionManager.getDefaultDataSubscriptionId()
                     dataSubId = defData
                     if (defData >= 0 && baseTm != null) {
                         dataTm = baseTm.createForSubscriptionId(defData)

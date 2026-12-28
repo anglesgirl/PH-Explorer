@@ -22,8 +22,8 @@ android {
         applicationId = "app.phexplorer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.8.5"
+        versionCode = 16
+        versionName = "1.8.6"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")

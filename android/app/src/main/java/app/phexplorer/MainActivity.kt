@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.telephony.TelephonyManager
 import android.provider.Settings
 import android.util.Rational
 import android.view.Gravity
@@ -490,6 +491,26 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun getCarrierLabel(): String {
+            // Auto carrier detection without READ_PHONE_STATE: networkOperatorName/
+            // networkOperator only need ACCESS_NETWORK_STATE (already declared).
+            return try {
+                val tm = getSystemService(TELEPHONY_SERVICE) as? TelephonyManager
+                val code = tm?.networkOperator?.trim().orEmpty()
+                val name = tm?.networkOperatorName?.trim().orEmpty().lowercase()
+                when {
+                    code.startsWith("46011") || code.startsWith("46003") || "telecom" in name || "ctcc" in name -> "telecom"
+                    code.startsWith("46000") || code.startsWith("46002") || code.startsWith("46004") || code.startsWith("46007") || "mobile" in name || "cmcc" in name -> "mobile"
+                    code.startsWith("46001") || code.startsWith("46006") || code.startsWith("46009") || "unicom" in name || "cucc" in name -> "unicom"
+                    code.isNotEmpty() || name.isNotEmpty() -> "other"
+                    else -> "unknown"
+                }
+            } catch (_: Exception) {
+                "unknown"
             }
         }
 

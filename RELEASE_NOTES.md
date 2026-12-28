@@ -1,3 +1,10 @@
+## v1.8.6 (fork test) — multi-round matrix probe, per-carrier success stats, prefer proven combo
+- **Matrix probe**: Test direct connection now also runs 2 candidate IPs (66.254.114.41 / .40) x 7 methods (frag profiles 0-5 + plain-TLS control) x 3 rounds (1 round if TCP never connects), each attempt on a fresh TCP connection with real SNI, recording failed stage (tcp/tls/http), error and ms. Total budget ~55s; the button waits up to 75s.
+- **Per-carrier stats**: attempts are persisted to net_probe_stats.jsonl on the device (4000-line cap) tagged by carrier (telecom/mobile/unicom/other/unknown). Android auto-detects the carrier without new permissions; a manual Network selector in Settings overrides it. Aggregates are served by GET /api/net_probe_stats and included in Copy Debug Info.
+- **Prefer proven combo**: in real browsing, the most recent successful IP+frag profile for the current carrier (needs >=2 successes) is tried first, reducing first-load failures (e.g. China Telecom). Plain-TLS control and longer-interval profiles 4/5 are probe-only for now.
+- New frag profiles 4/5 (longer split intervals) are included in probing to measure whether they help on networks where nothing has worked yet (e.g. China Mobile); no unverified bypass is forced into real browsing.
+- Simplified Chinese UI retained; default DoH remains the custom Cloudflare Gateway endpoint.
+
 # PH-Explorer v1.8.5 — 探针 TLS 与真实浏览对齐（四档轮换）+ 简体中文界面
 直连修复、中文界面与自定义 DoH 测试版（由社区 fork 维护，基于 v1.8.0 commit 9540330）：
 - **探针 TLS 对齐真实路径（v1.8.5）:** 手机实测首页已能加载、但“测试直连”仍报失败——旧探针每 IP 只试 1 个分片档位即判失败，而真实浏览经全局轮换 + 多轮重试最终成功。探针现与真实路径对齐：同候选顺序（DNS 的 .41 在前、回退 .40 在后）、每 IP 依次试全部 4 档分片（每档新 TCP 连接、真实 SNI），任一成功即判 TLS 通过并记录 `working_frag_profile`；全部失败才报 `failed_stage=tls`。

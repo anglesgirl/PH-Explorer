@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.5"
+APP_VERSION = "1.8.6"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -413,6 +413,8 @@ def get_net_config():
             "doh_provider": "cloudflare",
             "doh_url": DEFAULT_CUSTOM_DOH_URL,
             "swr_feed_cache": True,
+            "network_label": "",
+            "best_combo": {},
         }
         if os.path.isfile(p):
             try:
@@ -431,6 +433,10 @@ def get_net_config():
                     # the custom DoH endpoint when it is missing/blank.
                     cfg["doh_url"] = _normalize_doh_url(d.get("doh_url")) or DEFAULT_CUSTOM_DOH_URL
                     cfg["swr_feed_cache"] = bool(d.get("swr_feed_cache", True))
+                    _nl = str(d.get("network_label") or "").strip().lower()
+                    cfg["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "other", "unknown") else ""
+                    _bc = d.get("best_combo")
+                    cfg["best_combo"] = _bc if isinstance(_bc, dict) else {}
             except Exception:
                 pass
         _NET_CFG_MEM = cfg
@@ -465,6 +471,11 @@ def set_net_config(updates):
         else:
             # Clearing the field restores the built-in default endpoint.
             cur["doh_url"] = DEFAULT_CUSTOM_DOH_URL
+    if "network_label" in updates:
+        _nl = str(updates.get("network_label") or "").strip().lower()
+        cur["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "other", "unknown") else ""
+    if "best_combo" in updates and isinstance(updates.get("best_combo"), dict):
+        cur["best_combo"] = updates["best_combo"]
     if "swr_feed_cache" in updates:
         cur["swr_feed_cache"] = bool(updates["swr_feed_cache"])
     if "swr_enabled" in updates:
@@ -812,12 +823,16 @@ class _BioDpiTlsSocket:
         # record and longer inter-segment gaps defeat reassembly while the
         # real SNI stays intact (server still sees the correct hostname).
         if self._forced_profile is not None:
-            profile = int(self._forced_profile) % 4
+            profile = int(self._forced_profile)
         else:
             with _FRAG_PROFILE_LOCK:
                 _FRAG_PROFILE_COUNTER[0] += 1
                 profile = _FRAG_PROFILE_COUNTER[0] % 4
         self.profile_used = profile
+        if profile < 0:
+            # Probe-only plain-TLS control: send the ClientHello unfragmented.
+            self._raw.sendall(data)
+            return
         if len(data) > 9 and data[0] == 0x16 and data[1] == 0x03:
             rec_ver = data[1:3]
             rec_len = (data[3] << 8) | data[4]
@@ -842,6 +857,18 @@ class _BioDpiTlsSocket:
                     cut1 = min(max(1, (sni_pos - 2) if sni_pos > 2 else 2), mid)
                     parts = [payload[:cut1], payload[cut1:mid], payload[mid:]]
                     gaps = [0.02, 0.12]
+                elif profile == 4:
+                    # Probe variant: same SNI split as #0 but much longer gaps
+                    # (defeats DPI that reassembles short-gap splits).
+                    mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(3, rec_len // 2), 24)
+                    parts = [payload[:1], payload[1:mid], payload[mid:]]
+                    gaps = [0.15, 0.30]
+                elif profile == 5:
+                    # Probe variant: split inside SNI with long gaps, 4-way cut.
+                    mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else 24
+                    cut1 = min(max(1, (sni_pos - 2) if sni_pos > 2 else 2), mid)
+                    parts = [payload[:cut1], payload[cut1:mid], payload[mid:]]
+                    gaps = [0.12, 0.25]
                 else:
                     # Original gentle split (fast path, works on mild DPI)
                     mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(3, rec_len // 2), 24)
@@ -1000,6 +1027,27 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
             return
         candidates = self._candidate_ips or [self._resolved_ip or self.host]
         last_exc = None
+        # v1.8.6: if stats show a proven (ip, method) for this carrier, try it first
+        # (cuts the "first attempt fails" on flaky networks). Falls back to normal order.
+        _pref = _preferred_combo_for_carrier() if self._dpi_bypass else None
+        if _pref and _pref[0] in candidates and isinstance(_pref[1], int) and _pref[1] >= 0:
+            try:
+                _pip, _pmethod = _pref
+                _praw = socket.create_connection((_pip, self.port), self.timeout)
+                try:
+                    _praw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
+                self.sock = _BioDpiTlsSocket(_praw, _SSL_CTX_DPI, self.host, frag_profile=_pmethod)
+                self._resolved_ip = _pip
+                return
+            except Exception as _pex:
+                last_exc = _pex
+                try:
+                    _praw.close()
+                except Exception:
+                    pass
+                self.sock = None
         # Fragmented attempts first (when Shield is on): try each candidate IP.
         if self._dpi_bypass:
             for ip in candidates:
@@ -7748,6 +7796,190 @@ def _prewarm_hls_manifest(master_url, prewarm_segments=1, pref_q=0):
         pass
 
 
+# --- Per-carrier probe statistics (v1.8.6) ---
+# Each matrix attempt is appended to net_probe_stats.jsonl (bounded) next to
+# net_config.json; aggregates are computed on read so /api/net_probe_stats and
+# Copy Debug Info always reflect every run on this device.
+_PROBE_METHODS = [0, 1, 2, 3, 4, 5, -1]  # frag profiles 0-5 + plain TLS (-1) control
+_PROBE_ROUNDS = 3
+_PROBE_STATS_MAX_LINES = 4000
+_PROBE_STATS_LOCK = threading.Lock()
+
+
+def _probe_stats_path():
+    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+    return os.path.join(DOWNLOADS_DIR, "net_probe_stats.jsonl")
+
+
+def _carrier_label_from_name(name):
+    """Map an Android operator name / MCC-MNC hint to telecom/mobile/unicom/other."""
+    n = str(name or "").strip().lower()
+    if any(k in n for k in ("telecom", "ctcc", "chinatelecom", "46011", "46003")):
+        return "telecom"
+    if any(k in n for k in ("mobile", "cmcc", "chinamobile", "46000", "46002", "46004", "46007")):
+        return "mobile"
+    if any(k in n for k in ("unicom", "cucc", "chinaunicom", "46001", "46006", "46009")):
+        return "unicom"
+    return "unknown" if not n else "other"
+
+
+def _resolve_carrier_label(cfg=None):
+    """Carrier label for stats: saved manual label wins, else 'unknown'.
+    (Android auto-detect is injected by the UI via set_net_config network_label
+    when AndroidBridge.getCarrierLabel() is available; server.py alone cannot
+    read TelephonyManager under Chaquopy without extra permissions.)"""
+    if cfg is None:
+        cfg = get_net_config()
+    lab = str(cfg.get("network_label") or "").strip().lower()
+    return lab if lab in ("telecom", "mobile", "unicom", "other", "unknown") else "unknown"
+
+
+def _append_probe_attempts(records):
+    if not records:
+        return
+    try:
+        with _PROBE_STATS_LOCK:
+            path = _probe_stats_path()
+            with open(path, "a", encoding="utf-8") as f:
+                for r in records:
+                    f.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+            # Bound file growth: keep only the newest lines.
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                if len(lines) > _PROBE_STATS_MAX_LINES:
+                    tmp = path + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.writelines(lines[-_PROBE_STATS_MAX_LINES:])
+                    os.replace(tmp, path)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _load_probe_attempts(limit=4000):
+    out = []
+    try:
+        path = _probe_stats_path()
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        out.append(json.loads(line))
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+    return out[-limit:] if limit else out
+
+
+def _aggregate_probe_stats(attempts=None, carrier=None):
+    """Aggregate attempts by carrier x ip x method (+ per-carrier stage failures)."""
+    if attempts is None:
+        attempts = _load_probe_attempts()
+    groups = {}
+    carriers = {}
+    for a in attempts:
+        if not isinstance(a, dict):
+            continue
+        c = str(a.get("carrier") or "unknown")
+        if carrier and c != carrier:
+            continue
+        key = (c, str(a.get("ip") or ""), a.get("method"))
+        g = groups.setdefault(key, {"carrier": c, "ip": key[1], "method": key[2], "n": 0, "ok": 0, "ms_sum": 0, "ms_n": 0, "fail_stages": {}})
+        g["n"] += 1
+        if a.get("ok"):
+            g["ok"] += 1
+            try:
+                g["ms_sum"] += int(a.get("ms") or 0)
+                g["ms_n"] += 1
+            except Exception:
+                pass
+        else:
+            fs = str(a.get("failed_stage") or "?")
+            g["fail_stages"][fs] = g["fail_stages"].get(fs, 0) + 1
+        cc = carriers.setdefault(c, {"carrier": c, "attempts": 0, "ok": 0, "runs": set()})
+        cc["attempts"] += 1
+        if a.get("ok"):
+            cc["ok"] += 1
+        if a.get("run_id"):
+            cc["runs"].add(a["run_id"])
+    rows = []
+    for g in groups.values():
+        n = g["n"] or 0
+        rows.append({
+            "carrier": g["carrier"], "ip": g["ip"], "method": g["method"],
+            "attempts": n, "success": g["ok"],
+            "success_rate": round(g["ok"] / n, 4) if n else 0,
+            "avg_ms": int(g["ms_sum"] / g["ms_n"]) if g["ms_n"] else None,
+            "fail_stages": g["fail_stages"],
+        })
+    rows.sort(key=lambda r: (str(r["carrier"]), str(r["ip"]), str(r["method"])))
+    carrier_rows = []
+    for cc in carriers.values():
+        n = cc["attempts"] or 0
+        carrier_rows.append({
+            "carrier": cc["carrier"], "attempts": n, "success": cc["ok"],
+            "success_rate": round(cc["ok"] / n, 4) if n else 0,
+            "runs": len(cc["runs"]),
+        })
+    carrier_rows.sort(key=lambda r: str(r["carrier"]))
+    recent = []
+    for a in attempts[-30:]:
+        if isinstance(a, dict):
+            recent.append({k: a.get(k) for k in ("ts", "run_id", "carrier", "ip", "method", "ok", "failed_stage", "ms", "error")})
+    best = {}
+    for c in {r["carrier"] for r in rows}:
+        cand = [r for r in rows if r["carrier"] == c and r["attempts"] >= 2]
+        if not cand:
+            cand = [r for r in rows if r["carrier"] == c]
+        if cand:
+            cand.sort(key=lambda r: (-(r["success_rate"] or 0), -(r["success"] or 0), (r["avg_ms"] if r["avg_ms"] is not None else 10**9)))
+            top = cand[0]
+            best[c] = {"ip": top["ip"], "method": top["method"], "success_rate": top["success_rate"], "attempts": top["attempts"], "success": top["success"]}
+    return {
+        "ok": True, "version": APP_VERSION,
+        "total_attempts": len(attempts),
+        "groups": rows, "carriers": carrier_rows,
+        "best_by_carrier": best,
+        "recent": recent,
+    }
+
+
+def _remember_best_combo(carrier, ip, method):
+    """Persist the latest successful (ip, method) per carrier for real-path priority."""
+    try:
+        cfg = get_net_config()
+        bc = dict(cfg.get("best_combo") or {})
+        bc[str(carrier)] = {"ip": str(ip), "method": method, "ts": int(time.time())}
+        set_net_config({"best_combo": bc})
+    except Exception:
+        pass
+
+
+def _preferred_combo_for_carrier(carrier=None):
+    """(ip, method) to try first on the real browsing path, if stats support it."""
+    try:
+        cfg = get_net_config()
+        c = str(carrier or _resolve_carrier_label(cfg))
+        bc = (cfg.get("best_combo") or {}).get(c) or {}
+        ip = str(bc.get("ip") or "")
+        method = bc.get("method")
+        if ip and method is not None:
+            # Require corroboration: >=2 successes for this combo under this carrier.
+            agg = _aggregate_probe_stats(carrier=c)
+            for g in agg.get("groups", []):
+                if g.get("ip") == ip and g.get("method") == method and (g.get("success") or 0) >= 2:
+                    return ip, method
+    except Exception:
+        pass
+    return None
+
+
 def _probe_err_text(exc):
     """Compact 'Type: message' error text for probe stage results."""
     if exc is None:
@@ -8080,6 +8312,81 @@ def probe_direct_connect(force=False):
             pass
         if working_ip:
             break
+
+    # --- Multi-round matrix probe (v1.8.6): each IP x method x round, persisted ---
+    # Runs only when the quick probe above fully succeeded OR failed at tls/http
+    # stage with TCP reachable at least once; pure-TCP-refused networks would burn
+    # the whole budget on timeouts, so they get a shortened matrix (see below).
+    carrier = _resolve_carrier_label(cfg)
+    matrix = []
+    try:
+        _matrix_ips = [ip for ip in ips if ip in ("66.254.114.41", "66.254.114.40")] or list(ips[:2])
+        _tcp_ok_any = any(a.get("ok") for a in tcp_attempts)
+        _rounds = _PROBE_ROUNDS if _tcp_ok_any else 1
+        _run_id = f"{int(start)}-{carrier}"
+        _m_deadline = start + 55.0  # matrix gets its own budget beyond the 20s quick probe
+        _recs = []
+        for _round in range(1, _rounds + 1):
+            for _mip in _matrix_ips:
+                for _meth in _PROBE_METHODS:
+                    if time.time() > _m_deadline:
+                        break
+                    _t0 = time.time()
+                    _stage = "tcp"; _err = ""; _ok = False; _ms = 0
+                    _raw = None; _tls = None
+                    try:
+                        _raw = socket.create_connection((_mip, 443), timeout=3.0)
+                        try:
+                            _raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except Exception:
+                            pass
+                        _stage = "tls"
+                        _raw.settimeout(3.5)
+                        _tls = _BioDpiTlsSocket(_raw, _SSL_CTX_DPI, host, frag_profile=_meth)
+                        _stage = "http"
+                        _tls.settimeout(3.0)
+                        _tls.sendall(b"GET /robots.txt HTTP/1.1\r\nHost: www.pornhub.com\r\nConnection: close\r\nUser-Agent: " + USER_AGENT.encode() + b"\r\n\r\n")
+                        _data = _tls.recv(512)
+                        _ms = int((time.time() - _t0) * 1000)
+                        if _data:
+                            _ok = True; _stage = "http"
+                        else:
+                            _err = "empty response"
+                    except Exception as _exc:
+                        _ms = int((time.time() - _t0) * 1000)
+                        _err = _probe_err_text(_exc)
+                    finally:
+                        for _sck in (_tls, _raw):
+                            if _sck is not None:
+                                try:
+                                    _sck.close()
+                                except Exception:
+                                    pass
+                    _rec = {"ts": int(time.time()), "run_id": _run_id, "round": _round,
+                            "carrier": carrier, "ip": _mip, "method": _meth,
+                            "ok": bool(_ok), "failed_stage": "" if _ok else _stage,
+                            "ms": _ms, "error": _err[:220]}
+                    matrix.append(_rec); _recs.append(_rec)
+                if time.time() > _m_deadline:
+                    break
+            if time.time() > _m_deadline:
+                break
+        if _recs:
+            _append_probe_attempts(_recs)
+            _win_rec = next((r for r in _recs if r.get("ok")), None)
+            if _win_rec:
+                _remember_best_combo(carrier, _win_rec["ip"], _win_rec["method"])
+    except Exception as _mexc:
+        matrix = matrix or []
+        stages["matrix_error"] = _probe_err_text(_mexc)
+    stages["matrix"] = {"ok": any(r.get("ok") for r in matrix), "attempts": matrix,
+                        "rounds": _PROBE_ROUNDS, "methods": _PROBE_METHODS, "carrier": carrier}
+    try:
+        result["carrier"] = carrier
+        result["probe_stats_summary"] = _aggregate_probe_stats(carrier=carrier)
+    except Exception:
+        result["carrier"] = carrier
+        result["probe_stats_summary"] = None
 
     stages["tcp"] = {"ok": any(a["ok"] for a in tcp_attempts), "attempts": tcp_attempts}
     stages["tls"] = {"ok": any(a["ok"] for a in tls_attempts), "attempts": tls_attempts}
@@ -8902,6 +9209,9 @@ class AppHandler(BaseHTTPRequestHandler):
                     "dpi_bypass": bool(cfg.get("dpi_bypass")),
                     "doh_url": str(cfg.get("doh_url") or DEFAULT_CUSTOM_DOH_URL),
                     "custom_proxy": str(cfg.get("custom_proxy") or ""),
+                    "network_label": str(cfg.get("network_label") or ""),
+                    "best_combo": cfg.get("best_combo") or {},
+                    "carrier": _resolve_carrier_label(cfg),
                     "swr_enabled": bool(cfg.get("swr_feed_cache", True)),
                     "config": cfg,
                 })
@@ -9089,6 +9399,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 "dpi_bypass": bool(ncfg.get("dpi_bypass")),
                 "doh_url": str(ncfg.get("doh_url") or DEFAULT_CUSTOM_DOH_URL),
                 "custom_proxy": str(ncfg.get("custom_proxy") or ""),
+                "network_label": str(ncfg.get("network_label") or ""),
+                "best_combo": ncfg.get("best_combo") or {},
+                "carrier": _resolve_carrier_label(ncfg),
                 "swr_enabled": bool(ncfg.get("swr_feed_cache", True)),
                 "net_config": ncfg,
             })
@@ -9108,6 +9421,9 @@ class AppHandler(BaseHTTPRequestHandler):
         if path == "/api/net_probe":
             force = qs.get("force", ["0"])[0] == "1"
             return self.send_json(probe_direct_connect(force=force))
+        if path == "/api/net_probe_stats":
+            _car = (qs.get("carrier", [""])[0] or "").strip().lower()
+            return self.send_json(_aggregate_probe_stats(carrier=_car or None))
 
         if path == "/api/diagnostics":
             return self.send_json({

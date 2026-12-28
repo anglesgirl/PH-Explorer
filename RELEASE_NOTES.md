@@ -1,19 +1,14 @@
-# PH-Explorer v1.8.3 — 分段直连探测 + 简体中文界面 + 自定义 DoH
-
+# PH-Explorer v1.8.4 — TCP 拦截定位 + 自定义代理实测 + 简体中文界面
 直连修复、中文界面与自定义 DoH 测试版（由社区 fork 维护，基于 v1.8.0 commit 9540330）：
-
-- **分段直连探测（v1.8.3）:** “测试直连”现在强制先走自定义 DoH（即使保存的 DoH 开关为关，也会在探针里实际使用并在结果里标注 `doh_forced`）；探针改为分阶段短超时（自定义 DoH / 兜底 DoH / 系统 DNS / TCP / TLS 分片 / HTTP 各自独立计时，总预算 20 秒，前端 25 秒上限），结果返回 `failed_stage`、每阶段耗时/IP/错误类型，界面直接显示卡住的阶段和具体错误，不再只显示笼统的 TimeoutError；“复制调试信息”现在包含最近一次探针的完整分段结果与网络配置。`1.1.1.1` / `8.8.8.8` 仅作最后兜底且单次超时 ≤1.8 秒，不再串行叠加成长超时。
+- **TCP 层拦截定位（v1.8.4）:** 手机实测自定义 DoH 已通、但到 Pornhub IP 的 TCP 连接被快速拒绝（RST）。探针现尝试最多 4 个候选 IP；直连失败且已填自定义代理时，新增 `proxy` 阶段实测代理隧道（结果含 `proxy_ok` / `direct_ok` / `usable` / `hint`），界面直接提示“经代理可用”或“请填自定义代理”。保留真实 SNI 分片、自定义 DoH 默认端点与简体中文界面；`1.1.1.1` / `8.8.8.8` 仅作最后兜底。
+- **分段直连探测（v1.8.3）:** “测试直连”强制先走自定义 DoH，分阶段短超时（自定义 DoH / 兜底 DoH / 系统 DNS / TCP / TLS 分片 / HTTP 各自独立计时，总预算 20 秒，前端 25 秒上限），结果返回 `failed_stage`、每阶段耗时/IP/错误类型；“复制调试信息”包含最近一次探针完整结果与网络配置。
 - **直连修复（Shield ON 也能打开首页）:** 增强 TLS ClientHello 分片（4 档轮换：1 字节首记录 + SNI 内切分 + 长间隔），多 IP 候选自动回退，分片全失败时回退普通 TLS；安卓全新安装默认开启 Shield；新增设置里的“测试直连”与 `/api/net_probe` 诊断。
 - **自定义 DoH（v1.8.2）:** `1.1.1.1` / `8.8.8.8` 在部分手机网络上不可达，已不再作为默认解析路径。默认改用自定义 Cloudflare Gateway DoH 端点 `https://82sew1c85i.cloudflare-gateway.com/dns-query`，支持 dns-json 与 dns-message 两种格式、A/AAAA 解析；设置页新增可编辑的“自定义 DoH 地址”输入框，保存后立即生效并清 DNS 缓存；`1.1.1.1` / `8.8.8.8` / Quad9 仅在自定义端点全部失败时兜底。已有配置会保留原来的开关状态，仅自动补上默认 `doh_url`。
 - **简体中文界面:** 系统为中文时自动中文，也可在“探索设置 → 界面语言”手动切换中文/英文（保存在本设备）。覆盖首页、搜索、播放器控件、设置、Shield/网络、下载、Shorties、收藏/历史、媒体库与支持聊天等主要界面；视频标题、演员名、标签等站点内容保持原文。
-
-
 #### Download Native Android Edition
 - Tap **`PH-Explorer-Android.apk`** below on your Android phone or tablet (Android 8.0+) to install or update cleanly in-place!
-
 #### Download Desktop Edition (Windows / macOS / Linux)
 - Download **`PH-Explorer-Desktop.zip`** below, extract it, and run `start_server.bat` (Windows) or `./start.sh` (macOS / Linux).
-
 ---
 
 #### New Features in v1.8.0

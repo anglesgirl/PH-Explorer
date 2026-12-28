@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -746,8 +746,15 @@ def _resolve_host_via_doh(host, timeout=5.0):
     return ips[0] if ips else host
 
 
+# Verified fallback: 66.254.114.40 serves the same pornhub.com cert/service as the
+# DNS-published 66.254.114.41 (same Reflected AS29789 /24). Kept AFTER DNS IPs so
+# normal networks are unaffected; only helps if .41 alone is refused/blocked.
+_PORNHUB_FALLBACK_IPS = ["66.254.114.40"]
+
+
 def _candidate_ips_for_host(host, port=443, timeout=4.0):
-    """Ordered direct-connect candidates: DoH IPs first (when enabled), then system DNS IPs."""
+    """Ordered direct-connect candidates: DoH IPs first (when enabled), then system DNS IPs,
+    then verified same-service fallback IPs for pornhub.com hosts."""
     host = (host or "").strip().lower()
     if not host:
         return []
@@ -762,6 +769,10 @@ def _candidate_ips_for_host(host, port=443, timeout=4.0):
     for ip in _system_resolve_all(host, port):
         if ip not in out:
             out.append(ip)
+    if host in ("pornhub.com", "www.pornhub.com"):
+        for ip in _PORNHUB_FALLBACK_IPS:
+            if ip not in out:
+                out.append(ip)
     return out[:6]
 
 class _BioSocketRawIO(io.RawIOBase):
@@ -7944,6 +7955,11 @@ def probe_direct_connect(force=False):
     else:
         stages["dns_system"] = {"ok": False, "ms": 0, "ips": [], "skipped": True, "error": "not needed" if ips_all else "no time budget"}
 
+    # Verified same-service fallback (only tried after DNS IPs; see _PORNHUB_FALLBACK_IPS).
+    if host in ("pornhub.com", "www.pornhub.com"):
+        for _fb in _PORNHUB_FALLBACK_IPS:
+            if _fb not in ips_all:
+                ips_all.append(_fb)
     ips = ips_all[:4]
     result = {
         "ok": False,
@@ -7973,20 +7989,20 @@ def probe_direct_connect(force=False):
         result["error"] = "DNS resolution returned no IPs (custom DoH, fallback DoH and system DNS all failed)"
         return finish()
 
-    # --- TCP / TLS / HTTP stages (up to 2 candidate IPs, deadline-aware) ---
+    # --- TCP / TLS / HTTP stages (up to 4 candidate IPs, deadline-aware) ---
     tcp_attempts = []
     tls_attempts = []
     http_stage = {"ok": False, "ms": 0, "error": "not attempted", "status_line": ""}
     working_ip = ""
     status_line = ""
-    for idx, ip in enumerate(ips[:2]):
+    for idx, ip in enumerate(ips[:4]):
         if remain() < 2.0:
             break
         # TCP connect
         t0 = time.time()
         raw_sock = None
         try:
-            raw_sock = socket.create_connection((ip, 443), timeout=min(4.0 if idx == 0 else 3.0, max(0.5, remain() - 1.0)))
+            raw_sock = socket.create_connection((ip, 443), timeout=min(4.0 if idx == 0 else 2.5, max(0.5, remain() - 1.0)))
             try:
                 raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except Exception:
@@ -7996,7 +8012,7 @@ def probe_direct_connect(force=False):
             tcp_attempts.append({"ip": ip, "ok": False, "ms": int((time.time() - t0) * 1000), "error": _probe_err_text(exc)})
             continue
         # TLS handshake with fragmented ClientHello (real SNI preserved)
-        raw_sock.settimeout(min(5.0 if idx == 0 else 4.0, max(0.5, remain() - 0.8)))
+        raw_sock.settimeout(min(5.0 if idx == 0 else 3.5, max(0.5, remain() - 0.8)))
         t0 = time.time()
         tls = None
         try:
@@ -8034,6 +8050,35 @@ def probe_direct_connect(force=False):
     stages["tcp"] = {"ok": any(a["ok"] for a in tcp_attempts), "attempts": tcp_attempts}
     stages["tls"] = {"ok": any(a["ok"] for a in tls_attempts), "attempts": tls_attempts}
     stages["http"] = http_stage
+    # --- Custom-proxy stage: only when direct failed and a proxy is configured ---
+    proxy_stage = {"ok": False, "ms": 0, "error": "not configured" if not str(cfg.get("custom_proxy") or "").strip() else "not attempted", "status": ""}
+    proxy_ok = False
+    if not working_ip and str(cfg.get("custom_proxy") or "").strip() and remain() > 2.5:
+        _px = str(cfg.get("custom_proxy") or "").strip()
+        _pt0 = time.time()
+        try:
+            _pop = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": _px, "https": _px}),
+                _DpiHTTPSHandler(context=_SSL_CTX_DPI),
+                _NoRedirectHandler(),
+            )
+            _preq = urllib.request.Request("https://www.pornhub.com/robots.txt", headers={"User-Agent": USER_AGENT, "Connection": "close"})
+            try:
+                with _pop.open(_preq, timeout=min(8.0, max(2.0, remain() - 1.0))) as _presp:
+                    _pstatus = str(getattr(_presp, "status", "") or "")
+                    _presp.read(4096)
+                proxy_stage = {"ok": True, "ms": int((time.time() - _pt0) * 1000), "error": "", "status": _pstatus}
+                proxy_ok = True
+            except urllib.error.HTTPError as _phe:
+                # Any HTTP response via the tunnel (incl. 302 to /) proves the relay path works.
+                proxy_stage = {"ok": True, "ms": int((time.time() - _pt0) * 1000), "error": "", "status": str(_phe.code)}
+                proxy_ok = True
+        except Exception as _pex:
+            proxy_stage = {"ok": False, "ms": int((time.time() - _pt0) * 1000), "error": _probe_err_text(_pex), "status": ""}
+    stages["proxy"] = proxy_stage
+    result["proxy_ok"] = bool(proxy_ok)
+    result["direct_ok"] = bool(working_ip)
+    result["usable"] = bool(working_ip or proxy_ok)
     if working_ip:
         result["ok"] = True
         result["stage"] = "http"
@@ -8041,6 +8086,7 @@ def probe_direct_connect(force=False):
         result["working_ip"] = working_ip
         result["http_status_line"] = status_line
         result["error"] = ""
+        result["hint"] = "Direct connection works on this network."
     else:
         if not stages["tcp"]["ok"]:
             failed = "tcp"
@@ -8054,6 +8100,18 @@ def probe_direct_connect(force=False):
         result["stage"] = failed
         result["failed_stage"] = failed
         result["error"] = err[:300]
+        if failed == "tcp":
+            if proxy_ok:
+                result["hint"] = "Direct TCP is refused on this network, but your custom proxy works — the app will browse via the proxy. No change needed."
+            else:
+                result["hint"] = "Direct TCP to Pornhub IP is refused (RST) on this network before TLS — fragmentation cannot help at this layer. Fill in a Custom Proxy (http://host:port) in Settings to browse via a relay, or use a VPN."
+        elif failed in ("tls", "http"):
+            if proxy_ok:
+                result["hint"] = "Direct TLS/HTTP failed, but your custom proxy works — the app will browse via the proxy."
+            else:
+                result["hint"] = "Direct connection failed after TCP. Try enabling Shield, or fill in a Custom Proxy in Settings."
+        else:
+            result["hint"] = "DNS failed. Check the Custom DoH URL in Settings."
     return finish()
 
 

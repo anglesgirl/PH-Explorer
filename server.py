@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.7"
+APP_VERSION = "1.8.8"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -434,7 +434,7 @@ def get_net_config():
                     cfg["doh_url"] = _normalize_doh_url(d.get("doh_url")) or DEFAULT_CUSTOM_DOH_URL
                     cfg["swr_feed_cache"] = bool(d.get("swr_feed_cache", True))
                     _nl = str(d.get("network_label") or "").strip().lower()
-                    cfg["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "other", "unknown") else ""
+                    cfg["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "broadcast", "other", "unknown") else ""
                     _bc = d.get("best_combo")
                     cfg["best_combo"] = _bc if isinstance(_bc, dict) else {}
             except Exception:
@@ -473,7 +473,7 @@ def set_net_config(updates):
             cur["doh_url"] = DEFAULT_CUSTOM_DOH_URL
     if "network_label" in updates:
         _nl = str(updates.get("network_label") or "").strip().lower()
-        cur["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "other", "unknown") else ""
+        cur["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "broadcast", "other", "unknown") else ""
     if "best_combo" in updates and isinstance(updates.get("best_combo"), dict):
         cur["best_combo"] = updates["best_combo"]
     if "swr_feed_cache" in updates:
@@ -7802,8 +7802,56 @@ def _prewarm_hls_manifest(master_url, prewarm_segments=1, pref_q=0):
 # Copy Debug Info always reflect every run on this device.
 _PROBE_METHODS = [0, 1, 2, 3, 4, 5, -1]  # frag profiles 0-5 + plain TLS (-1) control
 _PROBE_ROUNDS = 3
+# v1.8.8 extra IPs (user asked to try the "wrong" ones too):
+# - secondary group gets a reduced matrix (methods x 2 rounds) so total
+#   probe time stays bounded; cert_ok is recorded per attempt and a
+#   cert mismatch is NEVER counted as success (see matrix loop).
+_PROBE_SECONDARY_IPS = ["66.254.114.42", "66.254.114.39", "66.254.114.46", "66.254.114.47"]
+_PROBE_SECONDARY_METHODS = [0, 3, -1]
+_PROBE_SECONDARY_ROUNDS = 2
+# - timeout-class IPs only get ONE quick TCP liveness check each
+#   (they timed out from the sandbox; on the phone they may differ).
+_PROBE_LIVENESS_IPS = [
+    "66.254.114.35", "66.254.114.36", "66.254.114.37", "66.254.114.38",
+    "66.254.114.43", "66.254.114.44", "66.254.114.45",
+    "66.254.114.48", "66.254.114.49", "66.254.114.50",
+    "66.254.115.40", "66.254.115.41",
+]
 _PROBE_STATS_MAX_LINES = 4000
 _PROBE_STATS_LOCK = threading.Lock()
+
+
+def _probe_cert_info(tls_sock, host):
+    """Best-effort peer-cert summary from a _BioDpiTlsSocket after handshake.
+    Returns (cert_ok, cert_summary). cert_ok requires the cert to cover the
+    requested host (CN or SAN dns entries). Never raises."""
+    try:
+        ssl_obj = getattr(tls_sock, "_ssl", None)
+        if ssl_obj is None:
+            return False, ""
+        cert = ssl_obj.getpeercert() or {}
+        names = []
+        for _tup in cert.get("subject", []) or []:
+            for _k, _v in _tup:
+                if _k == "commonName" and _v:
+                    names.append(str(_v))
+        for _entry in cert.get("subjectAltName", []) or []:
+            try:
+                if len(_entry) >= 2 and str(_entry[0]).lower() == "dns" and _entry[1]:
+                    names.append(str(_entry[1]))
+            except Exception:
+                pass
+        h = str(host or "").lower()
+        cert_ok = False
+        for _nm in names:
+            _n = _nm.lower().lstrip(".")
+            if _n == h or _n == "pornhub.com" or _n == "www.pornhub.com" or _n.endswith(".pornhub.com"):
+                cert_ok = True
+                break
+        summary = ",".join(names[:4])
+        return bool(cert_ok), summary[:160]
+    except Exception:
+        return False, ""
 
 
 def _probe_stats_path():
@@ -7812,13 +7860,24 @@ def _probe_stats_path():
 
 
 def _carrier_label_from_name(name):
-    """Map an Android operator name / MCC-MNC hint to telecom/mobile/unicom/other."""
+    """Map an Android operator name / MCC-MNC hint to a carrier label.
+    v1.8.8: MCC/MNC-first; 广电 (46015) gets its own 'broadcast' label and
+    must not be folded into 'mobile' (its traffic runs on 移动's RAN but it
+    is a separate network for probing/statistics purposes)."""
     n = str(name or "").strip().lower()
-    if any(k in n for k in ("telecom", "ctcc", "chinatelecom", "46011", "46003")):
+    if any(k in n for k in ("46015", "广电", "broadcast", "cbn")):
+        return "broadcast"
+    if any(k in n for k in ("46011", "46003", "46005")):
         return "telecom"
-    if any(k in n for k in ("mobile", "cmcc", "chinamobile", "46000", "46002", "46004", "46007")):
+    if any(k in n for k in ("46000", "46002", "46004", "46007", "46008", "46013", "46020")):
         return "mobile"
-    if any(k in n for k in ("unicom", "cucc", "chinaunicom", "46001", "46006", "46009")):
+    if any(k in n for k in ("46001", "46006", "46009", "46010")):
+        return "unicom"
+    if any(k in n for k in ("telecom", "ctcc", "chinatelecom", "中国电信")):
+        return "telecom"
+    if any(k in n for k in ("mobile", "cmcc", "chinamobile", "中国移动")):
+        return "mobile"
+    if any(k in n for k in ("unicom", "cucc", "chinaunicom", "中国联通")):
         return "unicom"
     return "unknown" if not n else "other"
 
@@ -7831,7 +7890,7 @@ def _resolve_carrier_label(cfg=None):
     if cfg is None:
         cfg = get_net_config()
     lab = str(cfg.get("network_label") or "").strip().lower()
-    return lab if lab in ("telecom", "mobile", "unicom", "other", "unknown") else "unknown"
+    return lab if lab in ("telecom", "mobile", "unicom", "broadcast", "other", "unknown") else "unknown"
 
 
 def _append_probe_attempts(records):
@@ -8142,7 +8201,7 @@ def _resolve_system_timed(host, timeout_s):
     return box.get("ips") or [], ms, ""
 
 
-def probe_direct_connect(force=False):
+def probe_direct_connect(force=False, carrier_info=None):
     """Staged direct-connect probe with per-stage short timeouts and a 20s overall budget.
 
     Stage order: dns_custom (forced even when the saved DoH toggle is off) ->
@@ -8163,6 +8222,21 @@ def probe_direct_connect(force=False):
         return deadline - time.time()
 
     cfg = get_net_config()
+    # v1.8.8: sanitized detection evidence injected by the Android UI
+    # (raw operator fields of the default-data subscription). Stored on the
+    # probe result and in each matrix record for later audit; the stats
+    # carrier label still follows the saved manual label if one is set.
+    _cinfo = {}
+    if isinstance(carrier_info, dict):
+        for _k in ("carrier", "sim_carrier", "network_operator_name", "network_operator", "sim_operator_name", "sim_operator"):
+            _v = carrier_info.get(_k)
+            if isinstance(_v, str):
+                _cinfo[_k] = _v.strip()[:80]
+        _dsid = carrier_info.get("data_subscription_id")
+        if isinstance(_dsid, int):
+            _cinfo["data_subscription_id"] = _dsid
+        if _cinfo.get("carrier") and _cinfo["carrier"] not in ("telecom", "mobile", "unicom", "broadcast", "other", "unknown"):
+            _cinfo["carrier"] = _carrier_label_from_name(_cinfo.get("network_operator") or _cinfo.get("network_operator_name") or "")
     config_doh = bool(cfg.get("doh_enabled"))
     doh_url = _effective_doh_url(cfg)
     host = "www.pornhub.com"
@@ -8215,6 +8289,7 @@ def probe_direct_connect(force=False):
         "stages": stages,
         "total_ms": 0,
         "budget_s": budget_s,
+        "carrier_info": _cinfo,
     }
 
     def finish():
@@ -8334,34 +8409,64 @@ def probe_direct_connect(force=False):
         _tcp_ok_any = any(a.get("ok") for a in tcp_attempts)
         _rounds = _PROBE_ROUNDS if _tcp_ok_any else 1
         _run_id = f"{int(start)}-{carrier}"
-        _m_deadline = start + 55.0  # matrix gets its own budget beyond the 20s quick probe
+        _m_deadline = start + 80.0  # v1.8.8: wider budget for extra IPs (frontend waits 110s)
         _recs = []
-        for _round in range(1, _rounds + 1):
+        # Unified attempt plan: (ip, method, round). Primary IPs get the full
+        # matrix; secondary IPs (.42/.39/.46/.47) get a reduced plan; the
+        # timeout-class IPs get a single TCP liveness check (method=None).
+        _plan = []
+        for _r in range(1, _rounds + 1):
             for _mip in _matrix_ips:
                 for _meth in _PROBE_METHODS:
+                    _plan.append((_mip, _meth, _r, "primary"))
+        _sec_rounds = _PROBE_SECONDARY_ROUNDS if _tcp_ok_any else 1
+        for _r in range(1, _sec_rounds + 1):
+            for _mip in _PROBE_SECONDARY_IPS:
+                for _meth in _PROBE_SECONDARY_METHODS:
+                    _plan.append((_mip, _meth, _r, "secondary"))
+        for _mip in _PROBE_LIVENESS_IPS:
+            _plan.append((_mip, None, 1, "liveness"))
+        for (_mip, _meth, _round, _group) in _plan:
+                if True:
                     if time.time() > _m_deadline:
                         break
                     _t0 = time.time()
                     _stage = "tcp"; _err = ""; _ok = False; _ms = 0
+                    _cert_ok = False; _cert = ""; _http_status = ""
                     _raw = None; _tls = None
                     try:
-                        _raw = socket.create_connection((_mip, 443), timeout=3.0)
+                        _raw = socket.create_connection((_mip, 443), timeout=1.5 if _group == "liveness" else 3.0)
                         try:
                             _raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         except Exception:
                             pass
-                        _stage = "tls"
-                        _raw.settimeout(3.5)
-                        _tls = _BioDpiTlsSocket(_raw, _SSL_CTX_DPI, host, frag_profile=_meth)
-                        _stage = "http"
-                        _tls.settimeout(3.0)
-                        _tls.sendall(b"GET /robots.txt HTTP/1.1\r\nHost: www.pornhub.com\r\nConnection: close\r\nUser-Agent: " + USER_AGENT.encode() + b"\r\n\r\n")
-                        _data = _tls.recv(512)
-                        _ms = int((time.time() - _t0) * 1000)
-                        if _data:
-                            _ok = True; _stage = "http"
+                        if _group == "liveness":
+                            # TCP-only liveness check for timeout-class IPs.
+                            _ms = int((time.time() - _t0) * 1000)
+                            _ok = True; _stage = "tcp"
                         else:
-                            _err = "empty response"
+                            _stage = "tls"
+                            _raw.settimeout(3.5)
+                            _tls = _BioDpiTlsSocket(_raw, _SSL_CTX_DPI, host, frag_profile=_meth)
+                            _cert_ok, _cert = _probe_cert_info(_tls, host)
+                            _stage = "http"
+                            _tls.settimeout(3.0)
+                            _tls.sendall(b"GET /robots.txt HTTP/1.1\r\nHost: www.pornhub.com\r\nConnection: close\r\nUser-Agent: " + USER_AGENT.encode() + b"\r\n\r\n")
+                            _data = _tls.recv(512)
+                            _ms = int((time.time() - _t0) * 1000)
+                            if _data:
+                                try:
+                                    _http_status = _data[:200].decode("utf-8", "ignore").splitlines()[0][:80] if _data else ""
+                                except Exception:
+                                    _http_status = ""
+                                if _cert_ok:
+                                    _ok = True; _stage = "http"
+                                else:
+                                    # Foreign service / wrong cert: record honestly,
+                                    # never count as a successful pornhub connection.
+                                    _stage = "tls"; _err = "cert mismatch: " + (_cert or "no SAN/CN for pornhub.com")
+                            else:
+                                _err = "empty response"
                     except Exception as _exc:
                         _ms = int((time.time() - _t0) * 1000)
                         _err = _probe_err_text(_exc)
@@ -8374,23 +8479,34 @@ def probe_direct_connect(force=False):
                                     pass
                     _rec = {"ts": int(time.time()), "run_id": _run_id, "round": _round,
                             "carrier": carrier, "ip": _mip, "method": _meth,
+                            "group": _group, "cert_ok": bool(_cert_ok), "cert": _cert,
+                            "http_status": _http_status,
                             "ok": bool(_ok), "failed_stage": "" if _ok else _stage,
-                            "ms": _ms, "error": _err[:220]}
+                            "ms": _ms, "error": _err[:220],
+                            "carrier_detected": _cinfo.get("carrier", ""),
+                            "network_operator": _cinfo.get("network_operator", ""),
+                            "network_operator_name": _cinfo.get("network_operator_name", ""),
+                            "sim_operator": _cinfo.get("sim_operator", ""),
+                            "sim_operator_name": _cinfo.get("sim_operator_name", ""),
+                            "data_subscription_id": _cinfo.get("data_subscription_id", -1)}
                     matrix.append(_rec); _recs.append(_rec)
-                if time.time() > _m_deadline:
-                    break
-            if time.time() > _m_deadline:
-                break
         if _recs:
             _append_probe_attempts(_recs)
-            _win_rec = next((r for r in _recs if r.get("ok")), None)
+            # Only a full primary-matrix success (cert_ok HTTP) counts as a
+            # proven combo; liveness/secondary hits must not pollute it.
+            _win_rec = next((r for r in _recs if r.get("ok") and r.get("group") == "primary" and r.get("method") is not None and r.get("method") >= 0), None)
             if _win_rec:
                 _remember_best_combo(carrier, _win_rec["ip"], _win_rec["method"])
     except Exception as _mexc:
         matrix = matrix or []
         stages["matrix_error"] = _probe_err_text(_mexc)
     stages["matrix"] = {"ok": any(r.get("ok") for r in matrix), "attempts": matrix,
-                        "rounds": _PROBE_ROUNDS, "methods": _PROBE_METHODS, "carrier": carrier}
+                        "rounds": _PROBE_ROUNDS, "methods": _PROBE_METHODS, "carrier": carrier,
+                        "primary_ips": list(_matrix_ips),
+                        "secondary_ips": list(_PROBE_SECONDARY_IPS),
+                        "secondary_methods": list(_PROBE_SECONDARY_METHODS),
+                        "secondary_rounds": _PROBE_SECONDARY_ROUNDS,
+                        "liveness_ips": list(_PROBE_LIVENESS_IPS)}
     try:
         result["carrier"] = carrier
         result["probe_stats_summary"] = _aggregate_probe_stats(carrier=carrier)
@@ -9430,7 +9546,13 @@ class AppHandler(BaseHTTPRequestHandler):
 
         if path == "/api/net_probe":
             force = qs.get("force", ["0"])[0] == "1"
-            return self.send_json(probe_direct_connect(force=force))
+            _cinfo_in = None
+            if self.command == "POST":
+                _body = payload if isinstance(payload, dict) else {}
+                _cinfo_in = _body.get("carrier_info")
+                if _body.get("force"):
+                    force = True
+            return self.send_json(probe_direct_connect(force=force, carrier_info=_cinfo_in))
         if path == "/api/net_probe_stats":
             _car = (qs.get("carrier", [""])[0] or "").strip().lower()
             return self.send_json(_aggregate_probe_stats(carrier=_car or None))

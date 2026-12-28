@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import android.provider.Settings
 import android.util.Rational
@@ -495,21 +496,82 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        private fun carrierLabelForPlmn(plmn: String, name: String): String {
+            // MCC/MNC-first mapping (460 = China). 广电 46015 per public PLMN
+            // tables (CSDN/Huawei docs); 46020 中国铁通 is treated as mobile
+            // group but kept visible via the raw PLMN in diagnostics.
+            val code = plmn.trim()
+            val n = name.trim().lowercase()
+            return when {
+                code.startsWith("46015") || "广电" in n || "broadcast" in n || "cbn" in n -> "broadcast"
+                code.startsWith("46011") || code.startsWith("46003") || code.startsWith("46005") -> "telecom"
+                code.startsWith("46000") || code.startsWith("46002") || code.startsWith("46004") ||
+                    code.startsWith("46007") || code.startsWith("46008") || code.startsWith("46013") ||
+                    code.startsWith("46020") -> "mobile"
+                code.startsWith("46001") || code.startsWith("46006") || code.startsWith("46009") ||
+                    code.startsWith("46010") -> "unicom"
+                code.isNotEmpty() -> "other"
+                "telecom" in n || "ctcc" in n || "中国电信" in n -> "telecom"
+                "mobile" in n || "cmcc" in n || "中国移动" in n -> "mobile"
+                "unicom" in n || "cucc" in n || "中国联通" in n -> "unicom"
+                n.isNotEmpty() -> "other"
+                else -> "unknown"
+            }
+        }
+
+        @JavascriptInterface
+        fun getCarrierInfoJson(): String {
+            // v1.8.8: identify the carrier of the DEFAULT DATA subscription,
+            // not whatever the default TelephonyManager happens to report.
+            // Root cause of "everything shows China Telecom": the old code
+            // read the plain TelephonyManager, which on dual-SIM phones
+            // follows the default voice/SIM slot, while mobile data may be
+            // on the other slot (e.g. 广电 card using 移动 network).
+            // Uses only ACCESS_NETWORK_STATE (already declared): creating a
+            // per-subscription TelephonyManager + reading operator fields
+            // needs no READ_PHONE_STATE. Returns a JSON string with raw
+            // evidence fields for diagnostics.
+            return try {
+                val baseTm = getSystemService(TELEPHONY_SERVICE) as? TelephonyManager
+                var dataTm: TelephonyManager? = null
+                var dataSubId = -1
+                try {
+                    val sm = getSystemService(SubscriptionManager::class.java)
+                    val defData = sm?.defaultDataSubscriptionId ?: -1
+                    dataSubId = defData
+                    if (defData >= 0 && baseTm != null) {
+                        dataTm = baseTm.createForSubscriptionId(defData)
+                    }
+                } catch (_: Exception) {
+                }
+                val tm = dataTm ?: baseTm
+                val netName = tm?.networkOperatorName?.trim().orEmpty()
+                val netCode = tm?.networkOperator?.trim().orEmpty()
+                val simName = tm?.simOperatorName?.trim().orEmpty()
+                val simCode = tm?.simOperator?.trim().orEmpty()
+                val label = carrierLabelForPlmn(netCode, netName)
+                val simLabel = carrierLabelForPlmn(simCode, simName)
+                val obj = JSONObject()
+                obj.put("carrier", label)
+                obj.put("sim_carrier", simLabel)
+                obj.put("network_operator_name", netName)
+                obj.put("network_operator", netCode)
+                obj.put("sim_operator_name", simName)
+                obj.put("sim_operator", simCode)
+                obj.put("data_subscription_id", dataSubId)
+                obj.put("mismatch", label != simLabel)
+                obj.toString()
+            } catch (e: Exception) {
+                JSONObject().put("carrier", "unknown").put("error", e.message ?: "error").toString()
+            }
+        }
+
         @JavascriptInterface
         fun getCarrierLabel(): String {
-            // Auto carrier detection without READ_PHONE_STATE: networkOperatorName/
-            // networkOperator only need ACCESS_NETWORK_STATE (already declared).
+            // Back-compat: derive from the data-subscription detection above.
             return try {
-                val tm = getSystemService(TELEPHONY_SERVICE) as? TelephonyManager
-                val code = tm?.networkOperator?.trim().orEmpty()
-                val name = tm?.networkOperatorName?.trim().orEmpty().lowercase()
-                when {
-                    code.startsWith("46011") || code.startsWith("46003") || "telecom" in name || "ctcc" in name -> "telecom"
-                    code.startsWith("46000") || code.startsWith("46002") || code.startsWith("46004") || code.startsWith("46007") || "mobile" in name || "cmcc" in name -> "mobile"
-                    code.startsWith("46001") || code.startsWith("46006") || code.startsWith("46009") || "unicom" in name || "cucc" in name -> "unicom"
-                    code.isNotEmpty() || name.isNotEmpty() -> "other"
-                    else -> "unknown"
-                }
+                val info = JSONObject(getCarrierInfoJson())
+                info.optString("carrier", "unknown").ifBlank { "unknown" }
             } catch (_: Exception) {
                 "unknown"
             }

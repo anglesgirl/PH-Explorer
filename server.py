@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.11"
+APP_VERSION = "1.8.12"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -8298,6 +8298,324 @@ def _resolve_system_timed(host, timeout_s):
     return box.get("ips") or [], ms, ""
 
 
+# --- Hembed CDN77 IP-pool enumeration test (v1.8.12 test build) ---
+# Question: how many CDN77 IPs does vdownload.hembed.com rotate through on
+# this device's network, and how many of them are actually reachable?
+# The user reports mobile/broadcast cannot reach most CDN77 IPs (IP-layer
+# problem) while 79.127.235.52 is allowed. So this test enumerates the pool
+# by querying the custom DoH repeatedly (the A TTL is ~15s and each answer
+# rotates ~5 IPs), then probes EVERY enumerated IP once with plain TLS
+# (plus tcp#9 as a control) and classifies tcp/tls/http separately.
+# The signed query is supplied at runtime only, used in-memory, never
+# stored/logged, and only masked in results/diagnostics.
+_HEMBED_HOST = "vdownload.hembed.com"
+_HEMBED_PATH = "/410060-2160p.mp4"
+_HEMBED_EXTRA_IPS = ["79.127.235.52"]  # user-confirmed mobile-allowed SGP node
+_HEMBED_ENUM_QUERIES = 30
+_HEMBED_BUDGET_S = 170.0
+
+
+def _sanitize_carrier_info(carrier_info):
+    """Sanitized detection evidence (same fields as the main probe)."""
+    _cinfo = {}
+    if isinstance(carrier_info, dict):
+        for _k in ("carrier", "sim_carrier", "network_operator_name", "network_operator", "sim_operator_name", "sim_operator"):
+            _v = carrier_info.get(_k)
+            if isinstance(_v, str):
+                _cinfo[_k] = _v.strip()[:80]
+        _dsid = carrier_info.get("data_subscription_id")
+        if isinstance(_dsid, int):
+            _cinfo["data_subscription_id"] = _dsid
+        if _cinfo.get("carrier") and _cinfo["carrier"] not in ("telecom", "mobile", "unicom", "broadcast", "other", "unknown"):
+            _cinfo["carrier"] = _carrier_label_from_name(_cinfo.get("network_operator") or _cinfo.get("network_operator_name") or "")
+    return _cinfo
+
+
+def _hembed_cert_ok(tls_sock, host):
+    """cert_ok for the hembed host: CN/SAN must cover vdownload.hembed.com
+    (exact, wildcard *.hembed.com, or parent hembed.com)."""
+    try:
+        ssl_obj = getattr(tls_sock, "_ssl", None)
+        if ssl_obj is None:
+            return False, ""
+        cert = ssl_obj.getpeercert() or {}
+        names = []
+        for _tup in cert.get("subject", []) or []:
+            for _k, _v in _tup:
+                if _k == "commonName" and _v:
+                    names.append(str(_v))
+        for _entry in cert.get("subjectAltName", []) or []:
+            try:
+                if len(_entry) >= 2 and str(_entry[0]).lower() == "dns" and _entry[1]:
+                    names.append(str(_entry[1]))
+            except Exception:
+                pass
+        h = str(host or "").lower()
+        cert_ok = False
+        for _nm in names:
+            _n = _nm.lower().lstrip(".")
+            if _n == h or _n == "hembed.com" or _n.endswith(".hembed.com"):
+                cert_ok = True
+                break
+        return bool(cert_ok), ",".join(names[:4])[:160]
+    except Exception:
+        return False, ""
+
+
+def _hembed_mask_query(q):
+    """Mask the secure token for diagnostics: keep prefix + length only."""
+    q = str(q or "")
+    if not q:
+        return ""
+    parts = []
+    for seg in q.lstrip("?").split("&"):
+        if "=" in seg:
+            _k, _v = seg.split("=", 1)
+            parts.append(_k + "=" + (_v[:4] + "...(len=" + str(len(_v)) + ")") if _v else _k + "=")
+        elif seg:
+            parts.append(seg[:12] + "...")
+    return "&".join(parts)
+
+
+def _doh_query_json(doh_url, name, qtype, timeout=5.0):
+    """One dns-json query against the custom DoH endpoint. Returns Answer list."""
+    _sep = "&" if "?" in doh_url else "?"
+    _u = f"{doh_url}{_sep}name={urllib.parse.quote(name)}&type={qtype}"
+    _req = urllib.request.Request(_u, headers={"Accept": "application/dns-json", "User-Agent": f"PH-Explorer/{APP_VERSION}"})
+    with urllib.request.urlopen(_req, timeout=max(0.5, timeout)) as _resp:
+        _data = json.loads(_resp.read().decode("utf-8", "ignore"))
+    return _data.get("Answer") or []
+
+
+def _hembed_ptr(ip):
+    """Best-effort PTR via system reverse lookup (short, never raises)."""
+    try:
+        return socket.gethostbyaddr(ip)[0][:120]
+    except Exception:
+        return ""
+
+
+def _hembed_net24(ip):
+    """Coarse network label: /24 for IPv4, first 4 hextets for IPv6."""
+    if ":" in ip:
+        return ":".join(ip.split(":")[:4]) + "::/64"
+    parts = ip.split(".")
+    return ".".join(parts[:3]) + ".0/24" if len(parts) == 4 else ip
+
+
+def _hembed_probe_ip(ip, method, path_q, host):
+    """One plain-TLS (method=-1) or tcp#9 (method=9) attempt against one IP.
+    Returns a record with separate tcp/tls/http stage verdicts."""
+    _t0 = time.time()
+    _rec = {"ip": ip, "method": method, "is_ipv6": ":" in ip, "tcp_ok": False,
+            "tls_ok": False, "cert_ok": False, "cert": "", "http_status": "",
+            "http_code": 0, "bytes": 0, "reachable": False, "full_ok": False,
+            "failed_stage": "tcp", "ms": 0, "error": ""}
+    _raw = None; _tls = None
+    try:
+        _raw = socket.create_connection((ip, 443), timeout=3.0)
+        try:
+            _raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        _rec["tcp_ok"] = True
+        _rec["failed_stage"] = "tls"
+        _raw.settimeout(3.5)
+        _tls = _BioDpiTlsSocket(_raw, _SSL_CTX_DPI, host, frag_profile=method)
+        _rec["tls_ok"] = True
+        _cert_ok, _cert = _hembed_cert_ok(_tls, host)
+        _rec["cert_ok"] = bool(_cert_ok); _rec["cert"] = _cert
+        if _cert_ok:
+            _rec["reachable"] = True
+        _rec["failed_stage"] = "http"
+        _tls.settimeout(4.0)
+        _req = (
+            f"GET {path_q} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n"
+            f"Range: bytes=0-1023\r\nUser-Agent: {USER_AGENT}\r\n\r\n"
+        ).encode("ascii", "ignore")
+        _tls.sendall(_req)
+        _data = _tls.recv(1024)
+        _rec["bytes"] = len(_data or b"")
+        if _data:
+            try:
+                _rec["http_status"] = _data[:200].decode("utf-8", "ignore").splitlines()[0][:80]
+            except Exception:
+                _rec["http_status"] = ""
+            try:
+                _rec["http_code"] = int(str(_rec["http_status"]).split()[1])
+            except Exception:
+                _rec["http_code"] = 0
+            if not _cert_ok:
+                _rec["failed_stage"] = "tls"
+                _rec["error"] = "cert mismatch: " + (_cert or "no SAN/CN for hembed.com")
+            elif _rec["http_code"] in (200, 206):
+                _rec["full_ok"] = True; _rec["failed_stage"] = ""
+            elif _rec["http_code"] == 0 and _rec["bytes"] >= 64:
+                _rec["full_ok"] = True; _rec["failed_stage"] = ""
+            else:
+                _rec["error"] = "unexpected HTTP status: " + (_rec["http_status"] or "no status line")
+        else:
+            _rec["error"] = "empty response"
+        if not _cert_ok and _rec["error"] == "":
+            _rec["error"] = "cert mismatch: " + (_cert or "no SAN/CN for hembed.com")
+    except Exception as _exc:
+        _rec["error"] = _probe_err_text(_exc)
+        if not _rec["tcp_ok"]:
+            _rec["failed_stage"] = "tcp"
+        elif not _rec["tls_ok"]:
+            _rec["failed_stage"] = "tls"
+    finally:
+        for _sck in (_tls, _raw):
+            if _sck is not None:
+                try:
+                    _sck.close()
+                except Exception:
+                    pass
+    _rec["ms"] = int((time.time() - _t0) * 1000)
+    return _rec
+
+
+def probe_hembed_pool(query_string="", carrier_info=None):
+    """Enumerate the vdownload.hembed.com CDN77 pool on this network and
+    count how many IPs are reachable.
+
+    1) Query the custom DoH >=30x (A+AAAA, plus the CNAME target) and merge
+       every distinct IP with its sighting count (answers rotate, TTL ~15s).
+    2) Add user-confirmed extra IPs (79.127.235.52) even if DNS hid them.
+    3) Probe each IPv4 with plain TLS once (tcp#9 only as a second attempt
+       on failure is skipped to keep runtime bounded; IPv6 gets a TCP-only
+       check since most mobile paths have no working IPv6 route here).
+    Success is split into reachable (TCP+TLS+cert_ok) vs full_ok
+    (HTTP 200/206, only meaningful when a secure query was supplied).
+    """
+    start = time.time()
+    cfg = get_net_config()
+    doh_url = _effective_doh_url(cfg)
+    host = _HEMBED_HOST
+    _cinfo = _sanitize_carrier_info(carrier_info)
+    carrier = _resolve_carrier_label(cfg)
+    query_string = str(query_string or "").strip()
+    if "://" in query_string:
+        try:
+            query_string = urllib.parse.urlsplit(query_string).query or ""
+        except Exception:
+            query_string = ""
+    if query_string.startswith("?"):
+        query_string = query_string[1:]
+    path_q = _HEMBED_PATH + ("?" + query_string if query_string else "")
+    deadline = start + _HEMBED_BUDGET_S
+
+    # --- Enumeration: repeated custom-DoH queries, merged with counts. ---
+    counts = {}   # ip -> sightings
+    cnames = []
+    enum_errors = []
+    n_queries = 0
+    _enum_deadline = min(deadline - 60.0, start + 75.0)
+    while n_queries < _HEMBED_ENUM_QUERIES and time.time() < _enum_deadline:
+        for _name in (host, "1497203185.rsc.cdn77.org"):
+            for _qt in ("A", "AAAA"):
+                try:
+                    _ans = _doh_query_json(doh_url, _name, _qt, timeout=4.0)
+                except Exception as _exc:
+                    enum_errors.append(_probe_err_text(_exc)[:120])
+                    continue
+                n_queries += 1
+                for _a in _ans:
+                    try:
+                        _t = int(_a.get("type") or 0)
+                        _v = str(_a.get("data") or "").strip().rstrip(".")
+                        if _t == 5 and _v and _v not in cnames:
+                            cnames.append(_v)
+                        elif _t in (1, 28) and _v:
+                            counts[_v] = counts.get(_v, 0) + 1
+                    except Exception:
+                        continue
+    # System DNS supplement (single shot, may differ from DoH GeoDNS).
+    s_ips, _s_ms, _s_err = _resolve_system_timed(host, 3.0)
+    for _ip in s_ips:
+        if _ip not in counts:
+            counts[_ip] = 0  # 0 = only seen via system DNS
+    for _ip in _HEMBED_EXTRA_IPS:
+        if _ip not in counts:
+            counts[_ip] = 0  # 0 = user-supplied extra candidate
+    all_ips = sorted(counts.keys(), key=lambda x: (":" in x, x))
+    v4 = [x for x in all_ips if ":" not in x]
+    v6 = [x for x in all_ips if ":" in x]
+
+    # --- Per-IP probing: plain TLS for IPv4; TCP-only note for IPv6. ---
+    results = []
+    for _ip in all_ips:
+        if time.time() > deadline:
+            results.append({"ip": _ip, "method": -1, "is_ipv6": ":" in _ip, "tcp_ok": False,
+                            "tls_ok": False, "cert_ok": False, "cert": "", "http_status": "",
+                            "http_code": 0, "bytes": 0, "reachable": False, "full_ok": False,
+                            "failed_stage": "tcp", "ms": 0, "error": "skipped: time budget exhausted",
+                            "dns_sightings": counts.get(_ip, 0), "ptr": "", "network": _hembed_net24(_ip)})
+            continue
+        _ptr = _hembed_ptr(_ip)
+        if ":" in _ip:
+            _t0 = time.time()
+            _rec = {"ip": _ip, "method": -1, "is_ipv6": True, "tcp_ok": False, "tls_ok": False,
+                    "cert_ok": False, "cert": "", "http_status": "", "http_code": 0, "bytes": 0,
+                    "reachable": False, "full_ok": False, "failed_stage": "tcp", "ms": 0,
+                    "error": "", "dns_sightings": counts.get(_ip, 0), "ptr": _ptr, "network": _hembed_net24(_ip)}
+            try:
+                _rs = socket.create_connection((_ip, 443), timeout=2.5)
+                _rs.close()
+                _rec["tcp_ok"] = True; _rec["failed_stage"] = "tls"; _rec["error"] = "IPv6 TCP ok; TLS not attempted (IPv6 counted separately)"
+            except Exception as _exc:
+                _rec["error"] = _probe_err_text(_exc)
+            _rec["ms"] = int((time.time() - _t0) * 1000)
+            results.append(_rec)
+        else:
+            _rec = _hembed_probe_ip(_ip, -1, path_q, host)
+            _rec["dns_sightings"] = counts.get(_ip, 0)
+            _rec["ptr"] = _ptr
+            _rec["network"] = _hembed_net24(_ip)
+            results.append(_rec)
+            # tcp#9 control only when plain TLS reached the TLS layer and
+            # failed there (TCP-refused IPs cannot be fixed by splitting).
+            if (not _rec.get("reachable")) and _rec.get("tcp_ok") and time.time() < deadline:
+                _rec9 = _hembed_probe_ip(_ip, 9, path_q, host)
+                _rec9["dns_sightings"] = counts.get(_ip, 0)
+                _rec9["ptr"] = _ptr
+                _rec9["network"] = _hembed_net24(_ip)
+                _rec9["control_for"] = "plain TLS failed at tls/http"
+                results.append(_rec9)
+        time.sleep(0.25)
+
+    def _cnt(pred):
+        return sum(1 for r in results if r.get("method") == -1 and pred(r))
+    summary = {
+        "total_enumerated": len(all_ips),
+        "ipv4": len(v4), "ipv6": len(v6),
+        "tcp_ok": _cnt(lambda r: r.get("tcp_ok")),
+        "tls_cert_ok_reachable": _cnt(lambda r: r.get("reachable")),
+        "full_http_ok": _cnt(lambda r: r.get("full_ok")),
+        "extra_ip_present": "79.127.235.52" in counts,
+        "enum_queries": n_queries,
+        "cnames": cnames,
+    }
+    total_ms = int((time.time() - start) * 1000)
+    return {
+        "ok": summary["full_http_ok"] > 0 or summary["tls_cert_ok_reachable"] > 0,
+        "version": APP_VERSION,
+        "host": host,
+        "path": _HEMBED_PATH,
+        "query_masked": _hembed_mask_query(query_string),
+        "has_query": bool(query_string),
+        "carrier": carrier,
+        "carrier_info": _cinfo,
+        "doh_url": doh_url,
+        "dns": {"endpoint": doh_url, "queries": n_queries, "cnames": cnames,
+                "system_ips": list(s_ips), "errors_sample": enum_errors[:3]},
+        "summary": summary,
+        "results": results,
+        "total_ms": total_ms,
+        "checked_at": int(start),
+    }
+
+
 def probe_direct_connect(force=False, carrier_info=None):
     """Staged direct-connect probe with per-stage short timeouts and a 20s overall budget.
 
@@ -9467,6 +9785,18 @@ class AppHandler(BaseHTTPRequestHandler):
                 return self.send_json(probe_direct_connect(force=_force, carrier_info=_cinfo_in))
             except Exception as exc:
                 return self.send_json({"ok": False, "error": f"net_probe failed: {exc}", "endpoint": "/api/net_probe"}, status=500)
+
+        if path == "/api/hembed_probe":
+            # v1.8.12 test build: CDN77 IP-pool enumeration vs
+            # vdownload.hembed.com. The signed query arrives at runtime
+            # only; it is used in-memory and masked in every response.
+            _body = payload if isinstance(payload, dict) else {}
+            _q = _body.get("query") or _body.get("secure_query") or ""
+            _cinfo_in = _body.get("carrier_info") if isinstance(_body.get("carrier_info"), dict) else None
+            try:
+                return self.send_json(probe_hembed_pool(query_string=str(_q), carrier_info=_cinfo_in))
+            except Exception as exc:
+                return self.send_json({"ok": False, "error": f"hembed_probe failed: {exc}", "endpoint": "/api/hembed_probe"}, status=500)
 
         if path == "/api/self_update":
             try:

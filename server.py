@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.9"
+APP_VERSION = "1.8.10"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -869,6 +869,42 @@ class _BioDpiTlsSocket:
                     cut1 = min(max(1, (sni_pos - 2) if sni_pos > 2 else 2), mid)
                     parts = [payload[:cut1], payload[cut1:mid], payload[mid:]]
                     gaps = [0.12, 0.25]
+                elif profile == 6:
+                    # v1.8.10 probe-only: profile #0 cut (1-byte first record +
+                    # split inside SNI) with 200ms/500ms gaps, aimed at DPI
+                    # reassembly windows / rate-limit resets.
+                    mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(3, rec_len // 2), 24)
+                    parts = [payload[:1], payload[1:mid], payload[mid:]]
+                    gaps = [0.20, 0.50]
+                elif profile == 7:
+                    # v1.8.10 probe-only: profile #5 cut (pre-SNI / SNI head)
+                    # with 200ms/500ms gaps.
+                    mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else 24
+                    cut1 = min(max(1, (sni_pos - 2) if sni_pos > 2 else 2), mid)
+                    parts = [payload[:cut1], payload[cut1:mid], payload[mid:]]
+                    gaps = [0.20, 0.50]
+                elif profile in (8, 9):
+                    # v1.8.10 probe-only TCP-segment splits: send the WHOLE
+                    # ClientHello record (header+payload) as separate TCP
+                    # segments with delays; the server reassembles one record.
+                    # Real SNI unchanged. tcp#8 = first segment 1 byte, then
+                    # 200ms, rest; tcp#9 = first segment up to the middle of
+                    # SNI (in the full record), then 300ms, rest.
+                    whole = data[: 5 + rec_len]
+                    rest = data[5 + rec_len :]
+                    if profile == 8:
+                        cut = 1
+                        gap = 0.20
+                    else:
+                        cut = (5 + sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(6, (5 + rec_len) // 2), 64)
+                        cut = min(max(2, cut), len(whole) - 1)
+                        gap = 0.30
+                    self._raw.sendall(whole[:cut])
+                    time.sleep(gap)
+                    self._raw.sendall(whole[cut:])
+                    if rest:
+                        self._raw.sendall(rest)
+                    return
                 else:
                     # Original gentle split (fast path, works on mild DPI)
                     mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(3, rec_len // 2), 24)
@@ -7800,23 +7836,27 @@ def _prewarm_hls_manifest(master_url, prewarm_segments=1, pref_q=0):
 # Each matrix attempt is appended to net_probe_stats.jsonl (bounded) next to
 # net_config.json; aggregates are computed on read so /api/net_probe_stats and
 # Copy Debug Info always reflect every run on this device.
+# v1.8.10: only the two verified Pornhub IPs (.41/.40) are probed. The
+# secondary/liveness IPs from v1.8.8 (.42/.39/.46/.47 + timeout-class) were
+# fully measured on telecom and broadcast with zero successes (TLS fail +
+# cert mismatch / TCP timeout), so per user instruction they are dropped
+# from the matrix instead of being re-measured every run. Their historical
+# rows stay in net_probe_stats.jsonl untouched.
+# New probe-only variants: frag#6/#7 = record splits with 200ms/500ms gaps;
+# tcp#8/#9 = whole-record TCP-segment splits (first segment 1 byte / up to
+# mid-SNI, 200ms/300ms gap). New variants get 5 rounds (when TCP connects)
+# to spot sporadic successes; standard methods keep 3 rounds. A 0.9s pause
+# between attempts keeps the matrix from looking like a burst scan.
 _PROBE_METHODS = [0, 1, 2, 3, 4, 5, -1]  # frag profiles 0-5 + plain TLS (-1) control
+_PROBE_NEW_METHODS = [6, 7, 8, 9]  # v1.8.10 long-gap record splits + TCP-segment splits
 _PROBE_ROUNDS = 3
-# v1.8.8 extra IPs (user asked to try the "wrong" ones too):
-# - secondary group gets a reduced matrix (methods x 2 rounds) so total
-#   probe time stays bounded; cert_ok is recorded per attempt and a
-#   cert mismatch is NEVER counted as success (see matrix loop).
-_PROBE_SECONDARY_IPS = ["66.254.114.42", "66.254.114.39", "66.254.114.46", "66.254.114.47"]
-_PROBE_SECONDARY_METHODS = [0, 3, -1]
-_PROBE_SECONDARY_ROUNDS = 2
-# - timeout-class IPs only get ONE quick TCP liveness check each
-#   (they timed out from the sandbox; on the phone they may differ).
-_PROBE_LIVENESS_IPS = [
-    "66.254.114.35", "66.254.114.36", "66.254.114.37", "66.254.114.38",
-    "66.254.114.43", "66.254.114.44", "66.254.114.45",
-    "66.254.114.48", "66.254.114.49", "66.254.114.50",
-    "66.254.115.40", "66.254.115.41",
-]
+_PROBE_NEW_ROUNDS = 5
+_PROBE_GAP_S = 0.9
+_PROBE_BUDGET_S = 150.0
+_PROBE_SECONDARY_IPS = []  # v1.8.10: dropped (already measured, user: ignore)
+_PROBE_SECONDARY_METHODS = []
+_PROBE_SECONDARY_ROUNDS = 0
+_PROBE_LIVENESS_IPS = []  # v1.8.10: dropped (already measured, user: ignore)
 _PROBE_STATS_MAX_LINES = 4000
 _PROBE_STATS_LOCK = threading.Lock()
 
@@ -8408,28 +8448,34 @@ def probe_direct_connect(force=False, carrier_info=None):
         _matrix_ips = _matrix_ips[:2]
         _tcp_ok_any = any(a.get("ok") for a in tcp_attempts)
         _rounds = _PROBE_ROUNDS if _tcp_ok_any else 1
+        _new_rounds = _PROBE_NEW_ROUNDS if _tcp_ok_any else 1
         _run_id = f"{int(start)}-{carrier}"
-        _m_deadline = start + 80.0  # v1.8.8: wider budget for extra IPs (frontend waits 110s)
+        _m_deadline = start + _PROBE_BUDGET_S  # v1.8.10: 150s budget (frontend waits 190s)
         _recs = []
-        # Unified attempt plan: (ip, method, round). Primary IPs get the full
-        # matrix; secondary IPs (.42/.39/.46/.47) get a reduced plan; the
-        # timeout-class IPs get a single TCP liveness check (method=None).
+        # v1.8.10 plan: only the two verified IPs (.41/.40). Standard methods
+        # (frag#0-5 + plain TLS) run _rounds rounds; the new long-gap record
+        # splits (frag#6/#7) and TCP-segment splits (tcp#8/#9) run _new_rounds
+        # rounds to spot sporadic successes. The v1.8.8 secondary/liveness IPs
+        # are no longer re-measured (already tested, user instruction).
         _plan = []
         for _r in range(1, _rounds + 1):
             for _mip in _matrix_ips:
                 for _meth in _PROBE_METHODS:
                     _plan.append((_mip, _meth, _r, "primary"))
-        _sec_rounds = _PROBE_SECONDARY_ROUNDS if _tcp_ok_any else 1
-        for _r in range(1, _sec_rounds + 1):
-            for _mip in _PROBE_SECONDARY_IPS:
-                for _meth in _PROBE_SECONDARY_METHODS:
-                    _plan.append((_mip, _meth, _r, "secondary"))
-        for _mip in _PROBE_LIVENESS_IPS:
-            _plan.append((_mip, None, 1, "liveness"))
+        for _r in range(1, _new_rounds + 1):
+            for _mip in _matrix_ips:
+                for _meth in _PROBE_NEW_METHODS:
+                    _plan.append((_mip, _meth, _r, "primary"))
+        _prev_ip = None
         for (_mip, _meth, _round, _group) in _plan:
-                if True:
-                    if time.time() > _m_deadline:
-                        break
+            if time.time() > _m_deadline:
+                break
+            # Pace attempts: pause between consecutive tries on the same IP
+            # so the matrix does not look like a burst scan to rate limiters.
+            if _prev_ip is not None and _mip == _prev_ip:
+                time.sleep(_PROBE_GAP_S)
+            _prev_ip = _mip
+            if True:
                     _t0 = time.time()
                     _stage = "tcp"; _err = ""; _ok = False; _ms = 0
                     _cert_ok = False; _cert = ""; _http_status = ""
@@ -8494,7 +8540,10 @@ def probe_direct_connect(force=False, carrier_info=None):
             _append_probe_attempts(_recs)
             # Only a full primary-matrix success (cert_ok HTTP) counts as a
             # proven combo; liveness/secondary hits must not pollute it.
-            _win_rec = next((r for r in _recs if r.get("ok") and r.get("group") == "primary" and r.get("method") is not None and r.get("method") >= 0), None)
+            # v1.8.10: new variants (frag#6/#7, tcp#8/#9) are probe-only and
+            # must NOT auto-promote into the real browsing path this version;
+            # promotion stays limited to the proven frag#0-5 methods.
+            _win_rec = next((r for r in _recs if r.get("ok") and r.get("group") == "primary" and isinstance(r.get("method"), int) and 0 <= r["method"] <= 5), None)
             if _win_rec:
                 _remember_best_combo(carrier, _win_rec["ip"], _win_rec["method"])
     except Exception as _mexc:
@@ -8503,6 +8552,9 @@ def probe_direct_connect(force=False, carrier_info=None):
     stages["matrix"] = {"ok": any(r.get("ok") for r in matrix), "attempts": matrix,
                         "rounds": _PROBE_ROUNDS, "methods": _PROBE_METHODS, "carrier": carrier,
                         "primary_ips": list(_matrix_ips),
+                        "new_methods": list(_PROBE_NEW_METHODS), "new_rounds": _PROBE_NEW_ROUNDS,
+                        "gap_s": _PROBE_GAP_S, "budget_s": _PROBE_BUDGET_S,
+                        "methods_all": list(_PROBE_METHODS) + list(_PROBE_NEW_METHODS),
                         "secondary_ips": list(_PROBE_SECONDARY_IPS),
                         "secondary_methods": list(_PROBE_SECONDARY_METHODS),
                         "secondary_rounds": _PROBE_SECONDARY_ROUNDS,
@@ -9345,7 +9397,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 return self.send_json({"error": str(exc)}, status=400)
 
         if path == "/api/net_probe":
-            # v1.8.9 fix: v1.8.8 frontend switched to POST (to carry
+            # v1.8.10 fix: v1.8.8 frontend switched to POST (to carry
             # carrier_info) but this POST branch was missing, so requests
             # fell through to the 404 "Not found" handler and the probe
             # failed instantly. payload was already parsed by do_POST.

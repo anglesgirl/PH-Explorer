@@ -53,7 +53,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
+DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 SUPPORT_RELAY_URL = (
@@ -372,6 +373,32 @@ def _net_config_path():
     return os.path.join(DOWNLOADS_DIR, "net_config.json")
 
 
+def _normalize_doh_url(raw):
+    """Normalize a user-supplied DoH endpoint URL; empty means 'use default'."""
+    u = str(raw or "").strip()
+    if not u:
+        return ""
+    if "://" not in u:
+        u = "https://" + u
+    if not u.lower().startswith(("https://", "http://")):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(u)
+    except Exception:
+        return ""
+    if not parsed.netloc:
+        return ""
+    return u.rstrip()
+
+
+def _effective_doh_url(cfg=None):
+    """Custom DoH endpoint (config value, else built-in default)."""
+    if cfg is None:
+        cfg = get_net_config()
+    u = _normalize_doh_url(cfg.get("doh_url") or "")
+    return u or DEFAULT_CUSTOM_DOH_URL
+
+
 def get_net_config():
     global _NET_CFG_MEM
     with _NET_CFG_LOCK:
@@ -384,6 +411,7 @@ def get_net_config():
             "dpi_bypass": _android_fresh,
             "custom_proxy": "",
             "doh_provider": "cloudflare",
+            "doh_url": DEFAULT_CUSTOM_DOH_URL,
             "swr_feed_cache": True,
         }
         if os.path.isfile(p):
@@ -399,6 +427,9 @@ def get_net_config():
                     cfg["custom_proxy"] = raw_px if raw_px.lower().startswith(("http://", "https://")) else ""
                     prov = str(d.get("doh_provider") or "cloudflare").lower()
                     cfg["doh_provider"] = prov if prov in ("cloudflare", "google") else "cloudflare"
+                    # Migration: keep the user's on/off choices, only backfill
+                    # the custom DoH endpoint when it is missing/blank.
+                    cfg["doh_url"] = _normalize_doh_url(d.get("doh_url")) or DEFAULT_CUSTOM_DOH_URL
                     cfg["swr_feed_cache"] = bool(d.get("swr_feed_cache", True))
             except Exception:
                 pass
@@ -424,6 +455,16 @@ def set_net_config(updates):
     if "doh_provider" in updates:
         prov = str(updates["doh_provider"] or "cloudflare").lower()
         cur["doh_provider"] = prov if prov in ("cloudflare", "google") else "cloudflare"
+    if "doh_url" in updates:
+        raw_doh = str(updates.get("doh_url") or "").strip()
+        if raw_doh:
+            norm = _normalize_doh_url(raw_doh)
+            if not norm:
+                raise ValueError("Custom DoH URL must be an http(s):// URL (e.g. https://dns.example/dns-query)")
+            cur["doh_url"] = norm
+        else:
+            # Clearing the field restores the built-in default endpoint.
+            cur["doh_url"] = DEFAULT_CUSTOM_DOH_URL
     if "swr_feed_cache" in updates:
         cur["swr_feed_cache"] = bool(updates["swr_feed_cache"])
     if "swr_enabled" in updates:
@@ -467,6 +508,142 @@ def _doh_providers_ordered():
     return ordered
 
 
+def _doh_build_wire_query(host, qtype=1, qid=0x1A2B):
+    """Build a minimal RFC1035 wire-format DNS query for dns-message DoH."""
+    q = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+    for part in host.strip().rstrip(".").split("."):
+        if part:
+            q += bytes([len(part)]) + part.encode("ascii", "ignore")
+    q += b"\x00" + struct.pack(">HH", qtype, 1)
+    return q
+
+
+def _doh_parse_wire_answers(data, want_types=(1, 28)):
+    """Parse A/AAAA answers from a dns-message response (compression-aware)."""
+    out = []
+    try:
+        if not data or len(data) < 12:
+            return out
+        _tid, _flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+        off = 12
+
+        def skip_name(o):
+            jumped = False
+            end = o
+            hops = 0
+            while o < len(data) and hops < 32:
+                ln = data[o]
+                if ln == 0:
+                    if not jumped:
+                        end = o + 1
+                    break
+                if ln & 0xC0 == 0xC0:
+                    if o + 1 >= len(data):
+                        break
+                    ptr = ((ln & 0x3F) << 8) | data[o + 1]
+                    if not jumped:
+                        end = o + 2
+                    jumped = True
+                    o = ptr
+                    hops += 1
+                    continue
+                o += ln + 1
+                hops += 1
+            return end
+
+        for _ in range(qd):
+            off = skip_name(off) + 4
+        for _ in range(an):
+            off = skip_name(off)
+            if off + 10 > len(data):
+                break
+            rtype, _rclass, _ttl, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+            off += 10
+            rdata = data[off:off + rdlen]
+            off += rdlen
+            if rtype in want_types:
+                if rtype == 1 and len(rdata) == 4:
+                    out.append(".".join(str(b) for b in rdata))
+                elif rtype == 28 and len(rdata) == 16:
+                    import ipaddress
+                    out.append(str(ipaddress.IPv6Address(rdata)))
+    except Exception:
+        pass
+    return out
+
+
+def _resolve_via_custom_doh(host, doh_url, timeout=4.0):
+    """Resolve A/AAAA via the configured custom DoH endpoint URL.
+
+    Tries dns-json (GET) first, then dns-message (POST wire format), so
+    endpoints that only speak one dialect still work. Returns [] on failure.
+    """
+    ips = []
+    if not doh_url or not host:
+        return ips
+    sep = "&" if "?" in doh_url else "?"
+    # --- dns-json over GET ---
+    for qtype, qname in ((1, "A"), (28, "AAAA")):
+        try:
+            u = f"{doh_url}{sep}name={urllib.parse.quote(host)}&type={qname}"
+            req = urllib.request.Request(u, headers={
+                "Accept": "application/dns-json",
+                "User-Agent": f"PH-Explorer/{APP_VERSION}",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", "ignore")
+            data = json.loads(body)
+            for ans in data.get("Answer") or []:
+                try:
+                    if int(ans.get("type") or 0) in (1, 28):
+                        v = str(ans.get("data") or "").strip()
+                        if v and v not in ips:
+                            ips.append(v)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if ips and qtype == 1:
+            break
+    if ips:
+        return ips
+    # --- dns-message over POST ---
+    for qtype in (1, 28):
+        try:
+            wire = _doh_build_wire_query(host, qtype)
+            req = urllib.request.Request(doh_url, data=wire, method="POST", headers={
+                "Content-Type": "application/dns-message",
+                "Accept": "application/dns-message",
+                "User-Agent": f"PH-Explorer/{APP_VERSION}",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            for ip in _doh_parse_wire_answers(raw, want_types=(qtype,)):
+                if ip not in ips:
+                    ips.append(ip)
+        except Exception:
+            pass
+        if ips and qtype == 1:
+            break
+    # --- dns-message over GET (base64url ?dns=) as last custom attempt ---
+    if not ips:
+        try:
+            import base64 as _b64
+            wire = _doh_build_wire_query(host, 1)
+            enc = _b64.urlsafe_b64encode(wire).rstrip(b"=").decode("ascii")
+            u = f"{doh_url}{sep}dns={urllib.parse.quote(enc)}"
+            req = urllib.request.Request(u, headers={
+                "Accept": "application/dns-message",
+                "User-Agent": f"PH-Explorer/{APP_VERSION}",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            ips.extend(_doh_parse_wire_answers(raw, want_types=(1, 28)))
+        except Exception:
+            pass
+    return ips
+
+
 def _system_resolve_all(host, port=443):
     """All A/AAAA IPs from system DNS (fallback when every DoH provider is unreachable)."""
     out = []
@@ -481,7 +658,8 @@ def _system_resolve_all(host, port=443):
 
 
 def _resolve_host_via_doh_all(host, timeout=4.0):
-    """Resolve all A IPs via encrypted DoH across several providers; returns [] on total failure."""
+    """Resolve via the custom DoH endpoint first; 1.1.1.1/8.8.8.8/Quad9 are
+    last-resort fallbacks only (unreachable on some mobile networks)."""
     host = (host or "").strip().lower()
     if not host:
         return []
@@ -492,6 +670,16 @@ def _resolve_host_via_doh_all(host, timeout=4.0):
         hit = _DOH_DNS_CACHE.get(host)
         if hit and now - hit[0] < 600:
             return [hit[1]]
+    # 1) Custom endpoint (default: Cloudflare Gateway) — primary path.
+    try:
+        custom_ips = _resolve_via_custom_doh(host, _effective_doh_url(), timeout=timeout)
+    except Exception:
+        custom_ips = []
+    if custom_ips:
+        with _DOH_LOCK:
+            _DOH_DNS_CACHE[host] = (now, custom_ips[0])
+        return custom_ips
+    # 2) Built-in dns-json providers as fallback.
     ips = []
     for ip_addr, sni_host, prov in _doh_providers_ordered():
         if ips:
@@ -550,7 +738,7 @@ def _resolve_host_via_doh_all(host, timeout=4.0):
 
 
 def _resolve_host_via_doh(host, timeout=5.0):
-    """Resolve A-record via encrypted HTTPS to 1.1.1.1 or 8.8.8.8 (bypasses ISP DNS poisoning without a VPN)."""
+    """Resolve A-record via the custom DoH endpoint (built-in providers as fallback)."""
     host = (host or "").strip().lower()
     if not host or re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
         return host
@@ -7556,6 +7744,7 @@ def probe_direct_connect(force=False):
         "ips": ips,
         "doh_enabled": bool(cfg.get("doh_enabled")),
         "dpi_bypass": bool(cfg.get("dpi_bypass")),
+        "doh_url": _effective_doh_url(cfg),
         "custom_proxy": str(cfg.get("custom_proxy") or ""),
         "error": "",
         "checked_at": int(now),
@@ -8343,6 +8532,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "doh_enabled": bool(cfg.get("doh_enabled")),
                     "dpi_bypass": bool(cfg.get("dpi_bypass")),
+                    "doh_url": str(cfg.get("doh_url") or DEFAULT_CUSTOM_DOH_URL),
                     "custom_proxy": str(cfg.get("custom_proxy") or ""),
                     "swr_enabled": bool(cfg.get("swr_feed_cache", True)),
                     "config": cfg,
@@ -8529,6 +8719,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 "ai_modes": available_ai_modes(),
                 "doh_enabled": bool(ncfg.get("doh_enabled")),
                 "dpi_bypass": bool(ncfg.get("dpi_bypass")),
+                "doh_url": str(ncfg.get("doh_url") or DEFAULT_CUSTOM_DOH_URL),
                 "custom_proxy": str(ncfg.get("custom_proxy") or ""),
                 "swr_enabled": bool(ncfg.get("swr_feed_cache", True)),
                 "net_config": ncfg,
@@ -8540,6 +8731,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "doh_enabled": bool(ncfg.get("doh_enabled")),
                 "dpi_bypass": bool(ncfg.get("dpi_bypass")),
+                "doh_url": str(ncfg.get("doh_url") or DEFAULT_CUSTOM_DOH_URL),
                 "custom_proxy": str(ncfg.get("custom_proxy") or ""),
                 "swr_enabled": bool(ncfg.get("swr_feed_cache", True)),
                 "config": ncfg,
@@ -9038,6 +9230,7 @@ def start_embedded_server(data_dir="", port=8765):
                         "dpi_bypass": True,
                         "custom_proxy": "",
                         "doh_provider": "cloudflare",
+                        "doh_url": DEFAULT_CUSTOM_DOH_URL,
                         "swr_feed_cache": True,
                     }, _f, indent=2)
                 with _NET_CFG_LOCK:

@@ -1,4 +1,10 @@
-### PH-Explorer v1.8.0 — Vertical Shorties Theater, Anti-DPI Network Shield, Mini-Player, Queue & Speed Overhaul
+# PH-Explorer v1.8.1 — Direct Connect Fix + 简体中文界面
+
+直连修复与中文界面测试版（由社区 fork 维护，基于 v1.8.0 commit 9540330）：
+
+- **直连修复（Shield ON 也能打开首页）:** 增强 TLS ClientHello 分片（4 档轮换：1 字节首记录 + SNI 内切分 + 长间隔），多 IP 候选 + 多 DoH 提供商（Cloudflare / Google / Quad9）自动回退，分片全失败时回退普通 TLS；安卓全新安装默认开启 Shield；新增设置里的“测试直连”与 `/api/net_probe` 诊断。
+- **简体中文界面:** 系统为中文时自动中文，也可在“探索设置 → 界面语言”手动切换中文/英文（保存在本设备）。覆盖首页、搜索、播放器控件、设置、Shield/网络、下载、Shorties、收藏/历史、媒体库与支持聊天等主要界面；视频标题、演员名、标签等站点内容保持原文。
+
 
 #### Download Native Android Edition
 - Tap **`PH-Explorer-Android.apk`** below on your Android phone or tablet (Android 8.0+) to install or update cleanly in-place!

@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 SUPPORT_RELAY_URL = (
@@ -74,6 +74,20 @@ DOWNLOADS_INDEX_PATH = os.path.join(DOWNLOADS_DIR, "downloads_index.json")
 
 # Single shared SSL context so Android/Desktop never re-loads CA certs from disk per request
 _SSL_CTX = ssl.create_default_context()
+
+# Dedicated context for Anti-DPI fragmented handshakes: pin ALPN to http/1.1 so the
+# ClientHello stays small/stable (no h2/h3 negotiation surprises on filtered routes).
+_SSL_CTX_DPI = ssl.create_default_context()
+try:
+    _SSL_CTX_DPI.set_alpn_protocols(["http/1.1"])
+except Exception:
+    pass
+
+# Rotates fragmentation profiles per connection attempt so a DPI profile that
+# reassembles one split pattern does not permanently block the next retry.
+_FRAG_PROFILE_LOCK = threading.Lock()
+_FRAG_PROFILE_COUNTER = [0]
+_NET_PROBE_CACHE = {"ts": 0.0, "result": None}
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -364,9 +378,10 @@ def get_net_config():
         if _NET_CFG_MEM is not None:
             return dict(_NET_CFG_MEM)
         p = _net_config_path()
+        _android_fresh = bool(IS_ANDROID)
         cfg = {
-            "doh_enabled": False,
-            "dpi_bypass": False,
+            "doh_enabled": _android_fresh,
+            "dpi_bypass": _android_fresh,
             "custom_proxy": "",
             "doh_provider": "cloudflare",
             "swr_feed_cache": True,
@@ -436,26 +451,51 @@ def set_net_config(updates):
     return dict(cur)
 
 
-def _resolve_host_via_doh(host, timeout=5.0):
-    """Resolve A-record via encrypted HTTPS to 1.1.1.1 or 8.8.8.8 (bypasses ISP DNS poisoning without a VPN)."""
+_DOH_PROVIDERS = [
+    ("1.1.1.1", "cloudflare-dns.com", "cloudflare"),
+    ("8.8.8.8", "dns.google", "google"),
+    ("1.0.0.1", "cloudflare-dns.com", "cloudflare"),
+    ("8.8.4.4", "dns.google", "google"),
+    ("9.9.9.9", "dns.quad9.net", "quad9"),
+]
+
+
+def _doh_providers_ordered():
+    cfg = get_net_config()
+    pref = str(cfg.get("doh_provider") or "cloudflare").lower()
+    ordered = [x for x in _DOH_PROVIDERS if x[2] == pref] + [x for x in _DOH_PROVIDERS if x[2] != pref]
+    return ordered
+
+
+def _system_resolve_all(host, port=443):
+    """All A/AAAA IPs from system DNS (fallback when every DoH provider is unreachable)."""
+    out = []
+    try:
+        for _fam, _typ, _proto, _cname, sockaddr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+            ip = str(sockaddr[0])
+            if ip and ip not in out:
+                out.append(ip)
+    except Exception:
+        pass
+    return out
+
+
+def _resolve_host_via_doh_all(host, timeout=4.0):
+    """Resolve all A IPs via encrypted DoH across several providers; returns [] on total failure."""
     host = (host or "").strip().lower()
-    if not host or re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
-        return host
+    if not host:
+        return []
+    if re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
+        return [host]
     now = time.time()
     with _DOH_LOCK:
         hit = _DOH_DNS_CACHE.get(host)
         if hit and now - hit[0] < 600:
-            return hit[1]
-
-    cfg = get_net_config()
-    providers = (
-        [("1.1.1.1", "cloudflare-dns.com", f"/dns-query?name={urllib.parse.quote(host)}&type=A"),
-         ("8.8.8.8", "dns.google", f"/resolve?name={urllib.parse.quote(host)}&type=A")]
-        if cfg.get("doh_provider") != "google"
-        else [("8.8.8.8", "dns.google", f"/resolve?name={urllib.parse.quote(host)}&type=A"),
-              ("1.1.1.1", "cloudflare-dns.com", f"/dns-query?name={urllib.parse.quote(host)}&type=A")]
-    )
-    for ip_addr, sni_host, path_q in providers:
+            return [hit[1]]
+    ips = []
+    for ip_addr, sni_host, prov in _doh_providers_ordered():
+        if ips:
+            break
         raw_sock = None
         tls_sock = None
         try:
@@ -464,10 +504,11 @@ def _resolve_host_via_doh(host, timeout=5.0):
                 raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except Exception:
                 pass
-            if cfg.get("dpi_bypass"):
-                tls_sock = _BioDpiTlsSocket(raw_sock, _SSL_CTX, sni_host)
+            tls_sock = _SSL_CTX_DPI.wrap_socket(raw_sock, server_hostname=sni_host)
+            if prov == "google":
+                path_q = f"/resolve?name={urllib.parse.quote(host)}&type=A"
             else:
-                tls_sock = _SSL_CTX.wrap_socket(raw_sock, server_hostname=sni_host)
+                path_q = f"/dns-query?name={urllib.parse.quote(host)}&type=A"
             req_bytes = (
                 f"GET {path_q} HTTP/1.1\r\n"
                 f"Host: {sni_host}\r\n"
@@ -483,7 +524,6 @@ def _resolve_host_via_doh(host, timeout=5.0):
                 chunks.append(b)
             raw_resp = b"".join(chunks)
             body_bytes = raw_resp.split(b"\r\n\r\n", 1)[-1]
-            # Handle simple chunked transfer if present
             if b"transfer-encoding: chunked" in raw_resp.split(b"\r\n\r\n", 1)[0].lower():
                 m_json = re.search(rb"(\{.*\})", body_bytes, re.S)
                 if m_json:
@@ -492,20 +532,49 @@ def _resolve_host_via_doh(host, timeout=5.0):
             for ans in data.get("Answer") or []:
                 if ans.get("type") == 1 and re.match(r"^\d+\.\d+\.\d+\.\d+$", str(ans.get("data") or "")):
                     resolved_ip = str(ans["data"])
-                    with _DOH_LOCK:
-                        _DOH_DNS_CACHE[host] = (now, resolved_ip)
-                    return resolved_ip
+                    if resolved_ip not in ips:
+                        ips.append(resolved_ip)
+            if ips:
+                with _DOH_LOCK:
+                    _DOH_DNS_CACHE[host] = (now, ips[0])
         except Exception:
             pass
         finally:
-            for s in (tls_sock, raw_sock):
-                if s is not None:
+            for s_ in (tls_sock, raw_sock):
+                if s_ is not None:
                     try:
-                        s.close()
+                        s_.close()
                     except Exception:
                         pass
-    return host
+    return ips
 
+
+def _resolve_host_via_doh(host, timeout=5.0):
+    """Resolve A-record via encrypted HTTPS to 1.1.1.1 or 8.8.8.8 (bypasses ISP DNS poisoning without a VPN)."""
+    host = (host or "").strip().lower()
+    if not host or re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
+        return host
+    ips = _resolve_host_via_doh_all(host, timeout=min(5.0, timeout))
+    return ips[0] if ips else host
+
+
+def _candidate_ips_for_host(host, port=443, timeout=4.0):
+    """Ordered direct-connect candidates: DoH IPs first (when enabled), then system DNS IPs."""
+    host = (host or "").strip().lower()
+    if not host:
+        return []
+    if re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
+        return [host]
+    cfg = get_net_config()
+    out = []
+    if cfg.get("doh_enabled"):
+        for ip in _resolve_host_via_doh_all(host, timeout=timeout):
+            if ip not in out:
+                out.append(ip)
+    for ip in _system_resolve_all(host, port):
+        if ip not in out:
+            out.append(ip)
+    return out[:6]
 
 class _BioSocketRawIO(io.RawIOBase):
     """Non-closing RawIOBase view for HTTPResponse.fp so Keep-Alive sockets survive fp.close()."""
@@ -537,6 +606,13 @@ class _BioDpiTlsSocket:
         self._do_handshake(server_hostname)
 
     def _send_fragmented_client_hello(self, data, server_hostname):
+        # Rotate through fragmentation profiles per attempt. Some DPI stacks
+        # reassemble the original 2ms SNI split; profiles with a 1-byte first
+        # record and longer inter-segment gaps defeat reassembly while the
+        # real SNI stays intact (server still sees the correct hostname).
+        with _FRAG_PROFILE_LOCK:
+            _FRAG_PROFILE_COUNTER[0] += 1
+            profile = _FRAG_PROFILE_COUNTER[0] % 4
         if len(data) > 9 and data[0] == 0x16 and data[1] == 0x03:
             rec_ver = data[1:3]
             rec_len = (data[3] << 8) | data[4]
@@ -545,20 +621,40 @@ class _BioDpiTlsSocket:
                 tail = data[5 + rec_len :]
                 sni_b = (server_hostname or "").encode("ascii", "ignore")
                 sni_pos = payload.find(sni_b) if len(sni_b) >= 4 else -1
-                mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(3, rec_len // 2), 24)
-                parts = [payload[:2], payload[2:mid], payload[mid:]]
-                recs = [b"\x16" + rec_ver + struct.pack("!H", len(p)) + p for p in parts if p]
+                if profile == 0:
+                    # 1-byte first record + split inside SNI, patient gaps
+                    mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(3, rec_len // 2), 24)
+                    parts = [payload[:1], payload[1:mid], payload[mid:]]
+                    gaps = [0.03, 0.08]
+                elif profile == 1:
+                    # Split right before SNI length field + inside SNI
+                    mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else 24
+                    parts = [payload[: max(2, sni_pos - 2)] if sni_pos > 2 else payload[:2], payload[max(2, sni_pos - 2) if sni_pos > 2 else 2 : mid], payload[mid:]]
+                    gaps = [0.05, 0.05]
+                elif profile == 2:
+                    # Four-way split: header / pre-SNI / SNI head / rest
+                    mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else 24
+                    cut1 = min(max(1, (sni_pos - 2) if sni_pos > 2 else 2), mid)
+                    parts = [payload[:cut1], payload[cut1:mid], payload[mid:]]
+                    gaps = [0.02, 0.12]
+                else:
+                    # Original gentle split (fast path, works on mild DPI)
+                    mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(3, rec_len // 2), 24)
+                    parts = [payload[:2], payload[2:mid], payload[mid:]]
+                    gaps = [0.002, 0.002]
+                parts = [q for q in parts if q]
+                recs = [b"\x16" + rec_ver + struct.pack("!H", len(q)) + q for q in parts]
                 if len(recs) >= 2:
-                    self._raw.sendall(recs[0])
-                    time.sleep(0.002)
-                    self._raw.sendall(recs[1])
-                    rest = b"".join(recs[2:]) + tail
-                    if rest:
-                        self._raw.sendall(rest)
+                    for i, rec in enumerate(recs):
+                        self._raw.sendall(rec)
+                        if i < len(gaps):
+                            time.sleep(gaps[i])
+                    if tail:
+                        self._raw.sendall(tail)
                     return
-        self._raw.sendall(data[:2])
-        time.sleep(0.002)
-        self._raw.sendall(data[2:])
+        self._raw.sendall(data[:1])
+        time.sleep(0.03)
+        self._raw.sendall(data[1:])
 
     def _flush_out(self, server_hostname=""):
         out = self._out_bio.read()
@@ -668,28 +764,27 @@ class _BioDpiTlsSocket:
 
 class _DohHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection supporting DoH IP resolution and/or Anti-DPI TLS ClientHello SNI fragmentation."""
-    def __init__(self, host, port=443, resolved_ip="", timeout=12, context=None, used_doh=True, dpi_bypass=False):
+    def __init__(self, host, port=443, resolved_ip="", timeout=12, context=None, used_doh=True, dpi_bypass=False, candidate_ips=None):
         super().__init__(host, port or 443, timeout=timeout, context=context)
         self._resolved_ip = resolved_ip or host
         self._used_doh = bool(used_doh)
         self._dpi_bypass = bool(dpi_bypass)
+        cands = list(candidate_ips or [])
+        if self._resolved_ip and self._resolved_ip not in cands:
+            cands.insert(0, self._resolved_ip)
+        self._candidate_ips = cands
 
     def connect(self):
-        if self._dpi_bypass and not self._tunnel_host:
+        if self._tunnel_host:
             raw_sock = socket.create_connection((self._resolved_ip, self.port), self.timeout)
             try:
                 try:
                     raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except Exception:
                     pass
-                self.sock = _BioDpiTlsSocket(raw_sock, self._context, self.host)
-                return
-            except ssl.SSLError:
-                try:
-                    raw_sock.close()
-                except Exception:
-                    pass
-                self.sock = None
+                self.sock = raw_sock
+                self._tunnel()
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._tunnel_host)
             except Exception:
                 try:
                     raw_sock.close()
@@ -697,26 +792,100 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                     pass
                 self.sock = None
                 raise
-        raw_sock = socket.create_connection((self._resolved_ip, self.port), self.timeout)
-        try:
+            return
+        candidates = self._candidate_ips or [self._resolved_ip or self.host]
+        last_exc = None
+        # Fragmented attempts first (when Shield is on): try each candidate IP.
+        if self._dpi_bypass:
+            for ip in candidates:
+                raw_sock = None
+                try:
+                    raw_sock = socket.create_connection((ip, self.port), self.timeout)
+                    try:
+                        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    self.sock = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, self.host)
+                    self._resolved_ip = ip
+                    return
+                except ssl.SSLError as exc:
+                    last_exc = exc
+                    if raw_sock is not None:
+                        try:
+                            raw_sock.close()
+                        except Exception:
+                            pass
+                    self.sock = None
+                    continue
+                except Exception as exc:
+                    last_exc = exc
+                    if raw_sock is not None:
+                        try:
+                            raw_sock.close()
+                        except Exception:
+                            pass
+                    self.sock = None
+                    continue
+            # All fragmented attempts failed: one plain-TLS try on the first IP
+            # (helps networks where DPI is absent but fragmentation trips the server).
+            candidates = candidates[:1]
+        for ip in candidates:
+            raw_sock = None
             try:
-                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except Exception:
-                pass
-            if self._tunnel_host:
+                raw_sock = socket.create_connection((ip, self.port), self.timeout)
+                try:
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+                self._resolved_ip = ip
+                return
+            except Exception as exc:
+                last_exc = exc
+                if raw_sock is not None:
+                    try:
+                        raw_sock.close()
+                    except Exception:
+                        pass
+                self.sock = None
+                continue
+        if last_exc is not None:
+            raise last_exc
+        raise ConnectionError(f"Could not connect to {self.host}")
+
+class _DpiHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler that fragments the tunneled ClientHello when Shield is on."""
+    def https_open(self, req):
+        return self.do_open(_DpiTunnelConnection, req, context=_SSL_CTX_DPI)
+
+
+class _DpiTunnelConnection(http.client.HTTPSConnection):
+    def connect(self):
+        cfg = get_net_config()
+        if cfg.get("dpi_bypass") and self._tunnel_host:
+            raw_sock = socket.create_connection((self.host, self.port), self.timeout)
+            try:
+                try:
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
                 self.sock = raw_sock
                 self._tunnel()
-                server_hostname = self._tunnel_host
-            else:
-                server_hostname = self.host
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
-        except Exception:
-            try:
-                raw_sock.close()
-            except Exception:
-                pass
-            self.sock = None
-            raise
+                self.sock = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, self._tunnel_host)
+                return
+            except ssl.SSLError:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+                self.sock = None
+                # fall through to plain tunnelled TLS below
+                raw_sock = socket.create_connection((self.host, self.port), self.timeout)
+                self.sock = raw_sock
+                self._tunnel()
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._tunnel_host)
+                return
+        super().connect()
 
 
 def _get_system_proxy_opener(follow_redirects=True):
@@ -738,7 +907,7 @@ def _get_system_proxy_opener(follow_redirects=True):
         opener = (
             urllib.request.build_opener(
                 urllib.request.ProxyHandler(px),
-                urllib.request.HTTPSHandler(context=_SSL_CTX),
+                _DpiHTTPSHandler(context=_SSL_CTX_DPI),
             )
             if has_px
             else None
@@ -746,7 +915,7 @@ def _get_system_proxy_opener(follow_redirects=True):
         noredir = (
             urllib.request.build_opener(
                 urllib.request.ProxyHandler(px),
-                urllib.request.HTTPSHandler(context=_SSL_CTX),
+                _DpiHTTPSHandler(context=_SSL_CTX_DPI),
                 _NoRedirectHandler(),
             )
             if has_px
@@ -793,7 +962,17 @@ def _ka_checkout(scheme, host, port, timeout, force_system_dns=False):
                         pass
     if scheme == "https":
         if doh_on or dpi_on:
-            target_ip = _resolve_host_via_doh(host, timeout=min(5.0, timeout)) if doh_on else host
+            if force_system_dns:
+                cands = _system_resolve_all(host, port or 443) or [host]
+                target_ip = cands[0]
+            elif doh_on:
+                cands = _candidate_ips_for_host(host, port or 443, timeout=min(4.0, timeout))
+                target_ip = cands[0] if cands else host
+                if not cands:
+                    cands = [host]
+            else:
+                cands = _system_resolve_all(host, port or 443) or [host]
+                target_ip = cands[0]
             return _DohHTTPSConnection(
                 host,
                 port or 443,
@@ -802,6 +981,7 @@ def _ka_checkout(scheme, host, port, timeout, force_system_dns=False):
                 context=_SSL_CTX,
                 used_doh=doh_on,
                 dpi_bypass=dpi_on,
+                candidate_ips=cands,
             ), False
         return http.client.HTTPSConnection(host, port or 443, timeout=timeout, context=_SSL_CTX), False
     return http.client.HTTPConnection(host, port or 80, timeout=timeout), False
@@ -925,6 +1105,8 @@ def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None
         fresh_attempt = 0
         force_sys_dns = False
         tried_sys_dns_fallback = False
+        _shield_on = bool(get_net_config().get("doh_enabled") or get_net_config().get("dpi_bypass"))
+        _max_fresh = max(retries, 5) if _shield_on else retries
         for _iter in range(retries + 19):
             conn, was_reused = _ka_checkout(scheme, host, port, timeout, force_system_dns=force_sys_dns)
             used_doh_conn = bool(getattr(conn, "_used_doh", False))
@@ -979,10 +1161,10 @@ def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None
                 last_exc = exc
                 if was_reused:
                     continue
-                if fresh_attempt >= retries:
+                if fresh_attempt >= _max_fresh:
                     break
                 fresh_attempt += 1
-                time.sleep(0.2 * fresh_attempt)
+                time.sleep(min(0.2 * fresh_attempt, 1.0))
 
         if last_exc is not None:
             raise last_exc
@@ -1453,7 +1635,9 @@ def _fetch_and_cache_hottest(cc_clean, page, ck):
         extra_headers = {"Cookie": f"accessAgeDisclaimerPH=1; overwriteCCVal={cc_clean}"}
 
     url = "https://www.pornhub.com/video?" + urllib.parse.urlencode(params)
-    page_html = http_get_text(url, timeout=14, extra_headers=extra_headers)
+    _ncfg = get_net_config()
+    _hottest_to = 20 if (_ncfg.get("doh_enabled") or _ncfg.get("dpi_bypass")) else 14
+    page_html = http_get_text(url, timeout=_hottest_to, extra_headers=extra_headers)
     parsed = parse_hottest_listing_html(page_html)
     items = parsed["items"]
 
@@ -7359,10 +7543,80 @@ def _prewarm_hls_manifest(master_url, prewarm_segments=1, pref_q=0):
         pass
 
 
+def probe_direct_connect(force=False):
+    """Cached lightweight direct-connect probe: DoH IPs + fragmented TLS to Pornhub."""
+    now = time.time()
+    if not force and _NET_PROBE_CACHE.get("result") is not None and now - _NET_PROBE_CACHE["ts"] < 120:
+        return dict(_NET_PROBE_CACHE["result"])
+    cfg = get_net_config()
+    ips = _candidate_ips_for_host("www.pornhub.com", 443, timeout=4.0)
+    result = {
+        "ok": False,
+        "stage": "dns",
+        "ips": ips,
+        "doh_enabled": bool(cfg.get("doh_enabled")),
+        "dpi_bypass": bool(cfg.get("dpi_bypass")),
+        "custom_proxy": str(cfg.get("custom_proxy") or ""),
+        "error": "",
+        "checked_at": int(now),
+    }
+    if not ips:
+        result["error"] = "DNS resolution returned no IPs"
+        _NET_PROBE_CACHE["ts"] = now
+        _NET_PROBE_CACHE["result"] = dict(result)
+        return result
+    result["stage"] = "tls"
+    last_err = ""
+    for ip in ips[:3]:
+        raw_sock = None
+        try:
+            raw_sock = socket.create_connection((ip, 443), timeout=8)
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+            tls = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, "www.pornhub.com")
+            tls.sendall(b"GET /robots.txt HTTP/1.1\r\nHost: www.pornhub.com\r\nConnection: close\r\nUser-Agent: " + USER_AGENT.encode() + b"\r\n\r\n")
+            data = tls.recv(2048)
+            try:
+                tls.close()
+            except Exception:
+                pass
+            if data:
+                result["ok"] = True
+                result["stage"] = "http"
+                result["working_ip"] = ip
+                result["http_status_line"] = data.split(b"\r\n", 1)[0].decode("utf-8", "ignore")[:80]
+                break
+            last_err = "empty response"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            if raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+    if not result["ok"]:
+        result["error"] = last_err[:300]
+    _NET_PROBE_CACHE["ts"] = now
+    _NET_PROBE_CACHE["result"] = dict(result)
+    return dict(result)
+
+
 def _prewarm_origin_tls():
     """Pre-warm a persistent TLS keep-alive socket to www.pornhub.com via a complete lightweight request."""
     try:
-        ka_fetch_bytes("https://www.pornhub.com/robots.txt", timeout=6, retries=0)
+        ka_fetch_bytes("https://www.pornhub.com/robots.txt", timeout=8, retries=1)
+    except Exception:
+        pass
+    try:
+        cfg = get_net_config()
+        if cfg.get("doh_enabled") or cfg.get("dpi_bypass"):
+            time.sleep(1.5)
+            try:
+                ka_fetch_bytes("https://www.pornhub.com/robots.txt", timeout=8, retries=1)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -8291,6 +8545,10 @@ class AppHandler(BaseHTTPRequestHandler):
                 "config": ncfg,
             })
 
+        if path == "/api/net_probe":
+            force = qs.get("force", ["0"])[0] == "1"
+            return self.send_json(probe_direct_connect(force=force))
+
         if path == "/api/diagnostics":
             return self.send_json({
                 "ok": True,
@@ -8299,6 +8557,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 "is_android": IS_ANDROID,
                 "system_proxy_active": bool(_get_system_proxy_opener() is not None),
                 "net_config": get_net_config(),
+                "direct_connect": probe_direct_connect(),
                 "ai_available": ai_tools_ready(),
                 "ai_modes": available_ai_modes(),
                 "recent_errors": get_recent_server_errors(),
@@ -8768,6 +9027,23 @@ def start_embedded_server(data_dir="", port=8765):
             DOWNLOADS_INDEX_PATH = os.path.join(DOWNLOADS_DIR, "downloads_index.json")
             TOOLS_DIR = os.path.join(DATA_DIR, "tools")
         os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+        # Fresh Android installs default Shield ON (DoH + fragmentation) so the
+        # first-open home feed works on filtered mobile networks without setup.
+        try:
+            _nc_path = _net_config_path()
+            if not os.path.isfile(_nc_path):
+                with open(_nc_path, "w", encoding="utf-8") as _f:
+                    json.dump({
+                        "doh_enabled": True,
+                        "dpi_bypass": True,
+                        "custom_proxy": "",
+                        "doh_provider": "cloudflare",
+                        "swr_feed_cache": True,
+                    }, _f, indent=2)
+                with _NET_CFG_LOCK:
+                    globals()["_NET_CFG_MEM"] = None
+        except Exception:
+            pass
         _restore_unfinished_downloads_on_boot()
         srv = ExclusiveThreadingHTTPServer(("127.0.0.1", PORT), AppHandler)
         t = threading.Thread(target=srv.serve_forever, name="PHExplorerServer", daemon=True)

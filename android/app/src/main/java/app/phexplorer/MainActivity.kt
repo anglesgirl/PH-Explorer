@@ -529,7 +529,7 @@ class MainActivity : AppCompatActivity() {
                 outFile.writeText(content, Charsets.UTF_8)
                 val uri = FileProvider.getUriForFile(
                     this@MainActivity,
-                    "${applicationId}.fileprovider",
+                    "${packageName}.fileprovider",
                     outFile
                 )
                 val sendIntent = Intent(Intent.ACTION_SEND).apply {

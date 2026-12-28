@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -7731,66 +7731,340 @@ def _prewarm_hls_manifest(master_url, prewarm_segments=1, pref_q=0):
         pass
 
 
+def _probe_err_text(exc):
+    """Compact 'Type: message' error text for probe stage results."""
+    if exc is None:
+        return ""
+    name = type(exc).__name__
+    msg = str(exc).strip()
+    txt = f"{name}: {msg}" if msg else name
+    return txt[:220]
+
+
+def _resolve_custom_timed(host, doh_url, budget_s):
+    """Probe-only custom DoH resolve (A record): dns-json first, then dns-message POST.
+    Each attempt is capped by the remaining budget. Returns (ips, ms, error, method)."""
+    t0 = time.time()
+    last_err = ""
+    if not doh_url or not host:
+        return [], 0, "no custom DoH URL configured", "none"
+    sep = "&" if "?" in doh_url else "?"
+    # dns-json over GET (A only — probe does not need AAAA)
+    try:
+        u = f"{doh_url}{sep}name={urllib.parse.quote(host)}&type=A"
+        req = urllib.request.Request(u, headers={
+            "Accept": "application/dns-json",
+            "User-Agent": f"PH-Explorer/{APP_VERSION}",
+        })
+        with urllib.request.urlopen(req, timeout=max(0.5, budget_s)) as resp:
+            body = resp.read().decode("utf-8", "ignore")
+        data = json.loads(body)
+        ips = []
+        for ans in data.get("Answer") or []:
+            try:
+                if int(ans.get("type") or 0) == 1:
+                    v = str(ans.get("data") or "").strip()
+                    if v and v not in ips:
+                        ips.append(v)
+            except Exception:
+                continue
+        if ips:
+            return ips, int((time.time() - t0) * 1000), "", "dns-json"
+        last_err = "dns-json returned no A answer"
+    except Exception as exc:
+        last_err = _probe_err_text(exc)
+    # dns-message over POST (A only), only if budget remains
+    spent = time.time() - t0
+    if budget_s - spent > 0.8:
+        try:
+            wire = _doh_build_wire_query(host, 1)
+            req = urllib.request.Request(doh_url, data=wire, method="POST", headers={
+                "Content-Type": "application/dns-message",
+                "Accept": "application/dns-message",
+                "User-Agent": f"PH-Explorer/{APP_VERSION}",
+            })
+            with urllib.request.urlopen(req, timeout=max(0.5, budget_s - spent)) as resp:
+                raw = resp.read()
+            ips = _doh_parse_wire_answers(raw, want_types=(1,))
+            if ips:
+                return ips, int((time.time() - t0) * 1000), "", "dns-message"
+            last_err = "dns-message returned no A answer"
+        except Exception as exc:
+            last_err = _probe_err_text(exc)
+    return [], int((time.time() - t0) * 1000), last_err, "dns-json+dns-message"
+
+
+def _doh_query_provider_a(host, ip_addr, sni_host, prov, timeout):
+    """Single built-in DoH provider A query (dns-json over direct TLS to provider IP)."""
+    raw_sock = socket.create_connection((ip_addr, 443), timeout=timeout)
+    tls_sock = None
+    try:
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        tls_sock = _SSL_CTX_DPI.wrap_socket(raw_sock, server_hostname=sni_host)
+        tls_sock.settimeout(timeout)
+        if prov == "google":
+            path_q = f"/resolve?name={urllib.parse.quote(host)}&type=A"
+        else:
+            path_q = f"/dns-query?name={urllib.parse.quote(host)}&type=A"
+        req_bytes = (
+            f"GET {path_q} HTTP/1.1\r\n"
+            f"Host: {sni_host}\r\n"
+            f"Accept: application/dns-json\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        tls_sock.sendall(req_bytes)
+        chunks = []
+        while True:
+            b = tls_sock.recv(16384)
+            if not b:
+                break
+            chunks.append(b)
+        raw_resp = b"".join(chunks)
+        body_bytes = raw_resp.split(b"\r\n\r\n", 1)[-1]
+        if b"transfer-encoding: chunked" in raw_resp.split(b"\r\n\r\n", 1)[0].lower():
+            m_json = re.search(rb"(\{.*\})", body_bytes, re.S)
+            if m_json:
+                body_bytes = m_json.group(1)
+        data = json.loads(body_bytes.decode("utf-8", "ignore"))
+        ips = []
+        for ans in data.get("Answer") or []:
+            if ans.get("type") == 1 and re.match(r"^\d+\.\d+\.\d+\.\d+$", str(ans.get("data") or "")):
+                v = str(ans["data"])
+                if v not in ips:
+                    ips.append(v)
+        return ips
+    finally:
+        for s_ in (tls_sock, raw_sock):
+            if s_ is not None:
+                try:
+                    s_.close()
+                except Exception:
+                    pass
+
+
+def _resolve_fallback_timed(host, budget_s):
+    """Last-resort built-in DoH (first Cloudflare + first Google), short per-provider timeout."""
+    t0 = time.time()
+    last_err = ""
+    tried = []
+    picks = []
+    for want in ("cloudflare", "google"):
+        for entry in _DOH_PROVIDERS:
+            if entry[2] == want and entry not in picks:
+                picks.append(entry)
+                break
+    for ip_addr, sni_host, prov in picks:
+        rem = budget_s - (time.time() - t0)
+        if rem < 0.4:
+            break
+        tried.append(f"{prov}@{ip_addr}")
+        try:
+            ips = _doh_query_provider_a(host, ip_addr, sni_host, prov, min(1.8, rem))
+            if ips:
+                return ips, int((time.time() - t0) * 1000), "", tried
+            last_err = "no A answer"
+        except Exception as exc:
+            last_err = _probe_err_text(exc)
+    return [], int((time.time() - t0) * 1000), last_err, tried
+
+
+def _resolve_system_timed(host, timeout_s):
+    """System DNS resolve in a daemon thread so getaddrinfo cannot block the probe."""
+    box = {}
+
+    def _run():
+        try:
+            box["ips"] = _system_resolve_all(host, 443)
+        except Exception as exc:  # pragma: no cover
+            box["error"] = exc
+
+    t0 = time.time()
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(max(0.3, timeout_s))
+    ms = int((time.time() - t0) * 1000)
+    if th.is_alive():
+        return [], ms, "TimeoutError: timed out"
+    if "error" in box:
+        return [], ms, _probe_err_text(box["error"])
+    return box.get("ips") or [], ms, ""
+
+
 def probe_direct_connect(force=False):
-    """Cached lightweight direct-connect probe: DoH IPs + fragmented TLS to Pornhub."""
+    """Staged direct-connect probe with per-stage short timeouts and a 20s overall budget.
+
+    Stage order: dns_custom (forced even when the saved DoH toggle is off) ->
+    dns_fallback (1.1.1.1/8.8.8.8, short timeout) -> dns_system -> tcp -> tls
+    (fragmented ClientHello, real SNI) -> http. Every stage records ok/ms/error
+    so the UI can show exactly where the connection gets stuck.
+    """
+    import copy as _copy
+
     now = time.time()
     if not force and _NET_PROBE_CACHE.get("result") is not None and now - _NET_PROBE_CACHE["ts"] < 120:
-        return dict(_NET_PROBE_CACHE["result"])
+        return _copy.deepcopy(_NET_PROBE_CACHE["result"])
+    start = time.time()
+    budget_s = 20.0
+    deadline = start + budget_s
+
+    def remain():
+        return deadline - time.time()
+
     cfg = get_net_config()
-    ips = _candidate_ips_for_host("www.pornhub.com", 443, timeout=4.0)
+    config_doh = bool(cfg.get("doh_enabled"))
+    doh_url = _effective_doh_url(cfg)
+    host = "www.pornhub.com"
+    stages = {}
+    ips_all = []
+
+    def add_ips(lst):
+        for ip in lst or []:
+            if ip not in ips_all:
+                ips_all.append(ip)
+
+    # --- DNS stage 1: custom DoH (forced for the probe regardless of toggle) ---
+    c_ips, c_ms, c_err, c_method = _resolve_custom_timed(host, doh_url, min(5.0, max(0.5, remain())))
+    stages["dns_custom"] = {"ok": bool(c_ips), "ms": int(c_ms), "ips": c_ips, "endpoint": doh_url, "method": c_method, "error": c_err}
+    add_ips(c_ips)
+    # --- DNS stage 2: built-in DoH fallback (short timeout, only if needed) ---
+    if not ips_all and remain() > 3.0:
+        f_ips, f_ms, f_err, f_tried = _resolve_fallback_timed(host, min(3.6, max(0.5, remain() - 2.5)))
+        stages["dns_fallback"] = {"ok": bool(f_ips), "ms": int(f_ms), "ips": f_ips, "providers": f_tried, "error": f_err}
+        add_ips(f_ips)
+    else:
+        stages["dns_fallback"] = {"ok": False, "ms": 0, "ips": [], "providers": [], "skipped": True, "error": "not needed" if ips_all else "no time budget"}
+    # --- DNS stage 3: system DNS (only if needed) ---
+    if not ips_all and remain() > 2.0:
+        s_ips, s_ms, s_err = _resolve_system_timed(host, min(2.5, max(0.5, remain() - 1.5)))
+        stages["dns_system"] = {"ok": bool(s_ips), "ms": int(s_ms), "ips": s_ips, "error": s_err}
+        add_ips(s_ips)
+    else:
+        stages["dns_system"] = {"ok": False, "ms": 0, "ips": [], "skipped": True, "error": "not needed" if ips_all else "no time budget"}
+
+    ips = ips_all[:4]
     result = {
         "ok": False,
         "stage": "dns",
+        "failed_stage": "dns",
         "ips": ips,
-        "doh_enabled": bool(cfg.get("doh_enabled")),
+        "doh_enabled": config_doh,
+        "config_doh_enabled": config_doh,
+        "doh_forced": not config_doh,
         "dpi_bypass": bool(cfg.get("dpi_bypass")),
-        "doh_url": _effective_doh_url(cfg),
+        "doh_url": doh_url,
         "custom_proxy": str(cfg.get("custom_proxy") or ""),
         "error": "",
-        "checked_at": int(now),
+        "checked_at": int(start),
+        "stages": stages,
+        "total_ms": 0,
+        "budget_s": budget_s,
     }
+
+    def finish():
+        result["total_ms"] = int((time.time() - start) * 1000)
+        _NET_PROBE_CACHE["ts"] = time.time()
+        _NET_PROBE_CACHE["result"] = _copy.deepcopy(result)
+        return _copy.deepcopy(result)
+
     if not ips:
-        result["error"] = "DNS resolution returned no IPs"
-        _NET_PROBE_CACHE["ts"] = now
-        _NET_PROBE_CACHE["result"] = dict(result)
-        return result
-    result["stage"] = "tls"
-    last_err = ""
-    for ip in ips[:3]:
+        result["error"] = "DNS resolution returned no IPs (custom DoH, fallback DoH and system DNS all failed)"
+        return finish()
+
+    # --- TCP / TLS / HTTP stages (up to 2 candidate IPs, deadline-aware) ---
+    tcp_attempts = []
+    tls_attempts = []
+    http_stage = {"ok": False, "ms": 0, "error": "not attempted", "status_line": ""}
+    working_ip = ""
+    status_line = ""
+    for idx, ip in enumerate(ips[:2]):
+        if remain() < 2.0:
+            break
+        # TCP connect
+        t0 = time.time()
         raw_sock = None
         try:
-            raw_sock = socket.create_connection((ip, 443), timeout=8)
+            raw_sock = socket.create_connection((ip, 443), timeout=min(4.0 if idx == 0 else 3.0, max(0.5, remain() - 1.0)))
             try:
                 raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except Exception:
                 pass
-            tls = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, "www.pornhub.com")
-            tls.sendall(b"GET /robots.txt HTTP/1.1\r\nHost: www.pornhub.com\r\nConnection: close\r\nUser-Agent: " + USER_AGENT.encode() + b"\r\n\r\n")
-            data = tls.recv(2048)
+            tcp_attempts.append({"ip": ip, "ok": True, "ms": int((time.time() - t0) * 1000), "error": ""})
+        except Exception as exc:
+            tcp_attempts.append({"ip": ip, "ok": False, "ms": int((time.time() - t0) * 1000), "error": _probe_err_text(exc)})
+            continue
+        # TLS handshake with fragmented ClientHello (real SNI preserved)
+        raw_sock.settimeout(min(5.0 if idx == 0 else 4.0, max(0.5, remain() - 0.8)))
+        t0 = time.time()
+        tls = None
+        try:
+            tls = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, host)
+            tls_attempts.append({"ip": ip, "ok": True, "ms": int((time.time() - t0) * 1000), "error": "", "frag_profile": int(_FRAG_PROFILE_COUNTER[0] % 4)})
+        except Exception as exc:
+            tls_attempts.append({"ip": ip, "ok": False, "ms": int((time.time() - t0) * 1000), "error": _probe_err_text(exc), "frag_profile": int(_FRAG_PROFILE_COUNTER[0] % 4)})
             try:
-                tls.close()
+                raw_sock.close()
             except Exception:
                 pass
+            continue
+        # HTTP request over the established TLS tunnel
+        t0 = time.time()
+        try:
+            tls.settimeout(min(4.0, max(0.5, remain())))
+            tls.sendall(b"GET /robots.txt HTTP/1.1\r\nHost: www.pornhub.com\r\nConnection: close\r\nUser-Agent: " + USER_AGENT.encode() + b"\r\n\r\n")
+            data = tls.recv(2048)
+            ms = int((time.time() - t0) * 1000)
             if data:
-                result["ok"] = True
-                result["stage"] = "http"
-                result["working_ip"] = ip
-                result["http_status_line"] = data.split(b"\r\n", 1)[0].decode("utf-8", "ignore")[:80]
-                break
-            last_err = "empty response"
+                status_line = data.split(b"\r\n", 1)[0].decode("utf-8", "ignore")[:80]
+                http_stage = {"ok": True, "ms": ms, "error": "", "status_line": status_line}
+                working_ip = ip
+            else:
+                http_stage = {"ok": False, "ms": ms, "error": "empty response", "status_line": ""}
         except Exception as exc:
-            last_err = f"{type(exc).__name__}: {exc}"
-            if raw_sock is not None:
-                try:
-                    raw_sock.close()
-                except Exception:
-                    pass
-    if not result["ok"]:
-        result["error"] = last_err[:300]
-    _NET_PROBE_CACHE["ts"] = now
-    _NET_PROBE_CACHE["result"] = dict(result)
-    return dict(result)
+            http_stage = {"ok": False, "ms": int((time.time() - t0) * 1000), "error": _probe_err_text(exc), "status_line": ""}
+        try:
+            tls.close()
+        except Exception:
+            pass
+        if working_ip:
+            break
 
+    stages["tcp"] = {"ok": any(a["ok"] for a in tcp_attempts), "attempts": tcp_attempts}
+    stages["tls"] = {"ok": any(a["ok"] for a in tls_attempts), "attempts": tls_attempts}
+    stages["http"] = http_stage
+    if working_ip:
+        result["ok"] = True
+        result["stage"] = "http"
+        result["failed_stage"] = ""
+        result["working_ip"] = working_ip
+        result["http_status_line"] = status_line
+        result["error"] = ""
+    else:
+        if not stages["tcp"]["ok"]:
+            failed = "tcp"
+            err = tcp_attempts[-1]["error"] if tcp_attempts else "no TCP attempt"
+        elif not stages["tls"]["ok"]:
+            failed = "tls"
+            err = tls_attempts[-1]["error"] if tls_attempts else "no TLS attempt"
+        else:
+            failed = "http"
+            err = http_stage["error"] or "no HTTP response"
+        result["stage"] = failed
+        result["failed_stage"] = failed
+        result["error"] = err[:300]
+    return finish()
+
+
+def _last_net_probe():
+    """Most recent probe result (no fresh probe triggered), or None if never run."""
+    r = _NET_PROBE_CACHE.get("result")
+    if not r:
+        return None
+    import copy as _copy
+
+    return _copy.deepcopy(r)
 
 def _prewarm_origin_tls():
     """Pre-warm a persistent TLS keep-alive socket to www.pornhub.com via a complete lightweight request."""
@@ -8749,7 +9023,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 "is_android": IS_ANDROID,
                 "system_proxy_active": bool(_get_system_proxy_opener() is not None),
                 "net_config": get_net_config(),
-                "direct_connect": probe_direct_connect(),
+                "direct_connect": (_last_net_probe() or probe_direct_connect()),
                 "ai_available": ai_tools_ready(),
                 "ai_modes": available_ai_modes(),
                 "recent_errors": get_recent_server_errors(),

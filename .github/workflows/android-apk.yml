@@ -35,6 +35,7 @@ jobs:
           V=$(grep -oP 'versionName\s*=\s*"\K[^"]+' android/app/build.gradle.kts)
           echo "tag=v${V}" >> "$GITHUB_OUTPUT"
           echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "shortsha=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Package Desktop Edition ZIP (Windows / macOS / Linux)
         run: |
@@ -43,7 +44,8 @@ jobs:
           mkdir -p dist_pkg/PH-Explorer/assets
           cp assets/banner.svg dist_pkg/PH-Explorer/assets/
           (cd dist_pkg && zip -r ../PH-Explorer-Desktop.zip PH-Explorer)
-          ls -lh PH-Explorer-Desktop.zip
+          cp PH-Explorer-Desktop.zip "PH-Explorer-v${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.shortsha }}-Desktop.zip"
+          ls -lh PH-Explorer-Desktop.zip "PH-Explorer-v${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.shortsha }}-Desktop.zip"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -96,6 +98,8 @@ jobs:
           fi
           gradle assembleRelease --no-daemon --stacktrace
           cp app/build/outputs/apk/release/app-release.apk ../PH-Explorer-Android.apk
+          cp ../PH-Explorer-Android.apk "../PH-Explorer-v${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.shortsha }}-Android.apk"
+          (cd .. && sha256sum PH-Explorer-Android.apk PH-Explorer-Desktop.zip "PH-Explorer-v${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.shortsha }}-Android.apk" "PH-Explorer-v${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.shortsha }}-Desktop.zip" > SHA256SUMS.txt && cat SHA256SUMS.txt)
           ls -lh ../PH-Explorer-Android.apk
 
       - name: Upload Release Artifacts
@@ -105,17 +109,23 @@ jobs:
           path: |
             PH-Explorer-Desktop.zip
             PH-Explorer-Android.apk
+            PH-Explorer-v${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.shortsha }}-Desktop.zip
+            PH-Explorer-v${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.shortsha }}-Android.apk
+            SHA256SUMS.txt
 
       - name: Publish Release (Preserving Download Counters)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
           VER: ${{ steps.ver.outputs.version }}
+          SHORTSHA: ${{ steps.ver.outputs.shortsha }}
           FORCE: ${{ github.event.inputs.force_reupload || 'false' }}
         run: |
+          APK_HASHED="PH-Explorer-v${VER}-${SHORTSHA}-Android.apk"
+          ZIP_HASHED="PH-Explorer-v${VER}-${SHORTSHA}-Desktop.zip"
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [ "$FORCE" = "true" ]; then
-              gh release upload "$TAG" PH-Explorer-Desktop.zip PH-Explorer-Android.apk --clobber
+              gh release upload "$TAG" PH-Explorer-Desktop.zip PH-Explorer-Android.apk "$ZIP_HASHED" "$APK_HASHED" SHA256SUMS.txt --clobber
             else
               echo "Release $TAG already exists — skipping asset overwrite to preserve GitHub download counters (bump versionName in build.gradle.kts for a new release)."
             fi
@@ -131,7 +141,13 @@ jobs:
               TITLE="${TAG} — Latest Release"
             fi
 
-            gh release create "$TAG" PH-Explorer-Desktop.zip PH-Explorer-Android.apk \
+            {
+              echo ""
+              echo "---"
+              echo "SHA256 checksums (see SHA256SUMS.txt asset):"
+              cat SHA256SUMS.txt
+            } >> /tmp/release_notes.md
+            gh release create "$TAG" PH-Explorer-Desktop.zip PH-Explorer-Android.apk "$ZIP_HASHED" "$APK_HASHED" SHA256SUMS.txt \
               --target "${{ github.sha }}" \
               --title "$TITLE" \
               --notes-file /tmp/release_notes.md

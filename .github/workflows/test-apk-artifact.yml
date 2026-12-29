@@ -70,7 +70,7 @@ jobs:
             keytool -genkeypair -v \
               -keystore "$PHE_KEYSTORE_FILE" \
               -alias "$PHE_KEY_ALIAS" \
-              -keysize 2048 -validity 10000 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass "$PHE_KEYSTORE_PASSWORD" \
               -keypass "$PHE_KEY_PASSWORD" \
               -dname "CN=PH-Explorer, OU=OpenSource, O=PH-Explorer, L=Local, S=NA, C=US"

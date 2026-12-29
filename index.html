@@ -5157,7 +5157,7 @@
       <div class="feedback-modal-head">
         <div class="feedback-modal-title" id="appSettingsHeading">
           <span>Explorer Settings</span>
-          <span class="feedback-pill" id="settingsVerBadge">v1.8.12</span>
+          <span class="feedback-pill" id="settingsVerBadge">v1.8.14</span>
         </div>
         <button type="button" class="pbtn" id="closeAppSettingsBtn" title="Close">&times;</button>
       </div>
@@ -5436,7 +5436,7 @@
         <div class="pref-title">Updates &amp; Releases</div>
         <div class="pref-row-inline">
           <div style="font-size:12.5px; color:#d4d4df;" id="settingsUpdateStatusText">
-            Running <strong>v1.8.13</strong>
+            Running <strong>v1.8.14</strong>
           </div>
           <div style="display:flex; gap:6px; align-items:center;">
             <button type="button" class="ui-btn" id="manualCheckUpdateBtn" style="height:30px; font-size:12px;">Check for Updates</button>
@@ -7757,7 +7757,7 @@
     /* ======================================================================
        v1.7.1: PREFERENCES, SIDE DRAWER, SETTINGS, HISTORY, COLLECTIONS & UPDATES
        ====================================================================== */
-    let APP_VERSION = "1.8.13";
+    let APP_VERSION = "1.8.14";
     const GITHUB_RELEASES_URL = "https://github.com/Ultron20U/PH-Explorer/releases/latest";
     const WATCH_HISTORY_KEY = "phx_watch_history";
     const SEARCH_HISTORY_KEY = "phx_search_history";
@@ -7814,7 +7814,7 @@
           const dpiToggle = document.getElementById("prefDpiBypassToggle");
           if (dpiToggle) dpiToggle.checked = h.dpi_bypass;
         }
-        if (h.manual_frag && typeof h.manual_frag === "object") {
+        if (h.manual_frag && typeof h.manual_frag === "object" && typeof pheNormalizeManualFrag === "function") {
           userPrefs.manualFrag = pheNormalizeManualFrag(h.manual_frag);
           if (typeof pheSyncManualFragUI === "function") pheSyncManualFragUI();
         }
@@ -7913,6 +7913,17 @@
     PHE_ZH_DICT["Probe timed out after 230s (matrix probe running?)"] = "探测超时（230 秒，矩阵还在跑？）";
     PHE_ZH_DICT["OK"] = "成功";
     PHE_ZH_DICT["Success"] = "成功";
+    PHE_ZH_DICT["Tune the ClientHello split yourself (mode / segments / strategy / per-segment delay in ms, 0-2000). Values are saved on this device and survive restarts. When enabled, browsing tries your manual parameters first and falls back to the built-in methods if they fail."] = "自己调 ClientHello 分片（模式 / 段数 / 策略 / 每段延迟毫秒数，0–2000）。参数保存在本机，重启不丢。启用后浏览优先用这组手动参数，失败再回退内置方法。";
+    PHE_ZH_DICT["— browsing uses the parameters below first"] = "— 浏览优先使用下方参数";
+    PHE_ZH_DICT["Mode:"] = "模式：";
+    PHE_ZH_DICT["Segments:"] = "段数：";
+    PHE_ZH_DICT["Split strategy:"] = "分片策略：";
+    PHE_ZH_DICT["Probe IP:"] = "探测 IP：";
+    PHE_ZH_DICT["Hembed IP pool:"] = "Hembed IP 池：";
+    PHE_ZH_DICT["Delay after segment 1 (ms):"] = "第 1 段后延迟（毫秒）：";
+    PHE_ZH_DICT["Delay after segment 2 (ms):"] = "第 2 段后延迟（毫秒）：";
+    PHE_ZH_DICT["Delay after segment 3 (ms):"] = "第 3 段后延迟（毫秒）：";
+    PHE_ZH_DICT["Delay after segment 4 (ms):"] = "第 4 段后延迟（毫秒）：";
     let PHE_LANG = pheResolveLang();
     function pheT(en) {
       if (PHE_LANG !== "zh" || en == null) return en;
@@ -8099,6 +8110,7 @@
       host.innerHTML = html;
     }
     function pheSyncManualFragUI() {
+      if (typeof pheNormalizeManualFrag !== "function") return;
       const cur = pheNormalizeManualFrag(userPrefs.manualFrag);
       userPrefs.manualFrag = cur;
       const tg = document.getElementById("prefManualFragToggle");
@@ -8146,9 +8158,9 @@
       const lines = summary.groups.map((g) => {
         const pct = Math.round((g.success_rate || 0) * 100);
         const avg = g.avg_ms ? " · " + g.avg_ms + "ms" : "";
-        return g.ip + " · " + pheMethodLabel(g.method) + ": " + g.success + "/" + g.attempts + " (" + pct + "%)" + avg;
+      return g.ip + " · " + pheMethodLabel(g.method) + ": " + g.success + "/" + g.attempts + " (" + pct + "%)" + avg;
       });
-      return pheT("Success by network") + (" (" + pheCarrierLabelText(summary.carrier || (summary.groups[0] && summary.groups[0].carrier)) + "):\n" + lines.join("\n");
+      return pheT("Success by network") + " (" + pheCarrierLabelText(summary.carrier || (summary.groups[0] && summary.groups[0].carrier)) + "):\n" + lines.join("\n");
     }
     function pheFormatProbeResult(data) {
       if (!data) return pheT("Direct connection failed");
@@ -13392,7 +13404,7 @@
         userPrefs.dpiBypass = Boolean(data.dpi_bypass);
         userPrefs.customProxy = String(data.custom_proxy || "");
         if (typeof data.network_label === "string") userPrefs.networkLabel = data.network_label;
-        if (data.manual_frag && typeof data.manual_frag === "object") userPrefs.manualFrag = pheNormalizeManualFrag(data.manual_frag);
+        if (data.manual_frag && typeof data.manual_frag === "object" && typeof pheNormalizeManualFrag === "function") userPrefs.manualFrag = pheNormalizeManualFrag(data.manual_frag);
         if (data.real_connect && typeof data.real_connect === "object") lastRealConnect = data.real_connect;
         if (data.telecom_tcp9_first) lastTelecomTcp9First = data.telecom_tcp9_first;
         const netSelSync = document.getElementById("prefNetworkLabelSelect");

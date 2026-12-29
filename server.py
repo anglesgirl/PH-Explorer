@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.14"
+APP_VERSION = "1.8.15"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -465,6 +465,8 @@ def get_net_config():
             "swr_feed_cache": True,
             "network_label": "",
             "best_combo": {},
+            "auto_frag_enabled": True,
+            "auto_frag_last": {},
             "manual_frag": _normalize_manual_frag(None),
         }
         if os.path.isfile(p):
@@ -488,6 +490,9 @@ def get_net_config():
                     cfg["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "broadcast", "other", "unknown") else ""
                     _bc = d.get("best_combo")
                     cfg["best_combo"] = _bc if isinstance(_bc, dict) else {}
+                    cfg["auto_frag_enabled"] = bool(d.get("auto_frag_enabled", True))
+                    _al = d.get("auto_frag_last")
+                    cfg["auto_frag_last"] = _al if isinstance(_al, dict) else {}
                     cfg["manual_frag"] = _normalize_manual_frag(d.get("manual_frag"))
             except Exception:
                 pass
@@ -528,6 +533,10 @@ def set_net_config(updates):
         cur["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "broadcast", "other", "unknown") else ""
     if "best_combo" in updates and isinstance(updates.get("best_combo"), dict):
         cur["best_combo"] = updates["best_combo"]
+    if "auto_frag_enabled" in updates:
+        cur["auto_frag_enabled"] = bool(updates["auto_frag_enabled"])
+    if "auto_frag_last" in updates and isinstance(updates.get("auto_frag_last"), dict):
+        cur["auto_frag_last"] = updates["auto_frag_last"]
     if "manual_frag" in updates:
         # Merge with the saved manual params so partial updates (e.g. only
         # toggling enabled) keep the other fields; then sanitize.
@@ -1241,9 +1250,15 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
             return
         candidates = self._candidate_ips or [self._resolved_ip or self.host]
         last_exc = None
+        _auto_key = ""
+        try:
+            _auto_key = str(_resolve_carrier_label())
+        except Exception:
+            _auto_key = ""
         # Priority order for the first fragmented attempt (Shield on):
         #  0. manual lab params (v1.8.13, only when manual_frag.enabled)
-        #  1. saved best_combo (frag#0-5 with >=2 measured successes)
+        #  1. auto-test winner / saved best_combo (>=2/3 auto round, or >=2
+        #     corroborated matrix successes; tcp#8/#9 included since v1.8.15)
         #  2. telecom-only default (.40, tcp#9) from the v1.8.10 matrix
         #  3. normal candidate order with the global frag rotation
         # tcp#9 reuses the exact _BioDpiTlsSocket profile-9 send path the
@@ -1299,9 +1314,18 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                 self._connect_ip = _pip
                 self._connect_method = _pmethod
                 _note_real_connect(_pip, _pmethod)
+                _AUTO_FRAG_FAIL_COUNTS[_auto_key] = 0
                 return
             except Exception as _pex:
                 last_exc = _pex
+                if _auto_key:
+                    _AUTO_FRAG_FAIL_COUNTS[_auto_key] = _AUTO_FRAG_FAIL_COUNTS.get(_auto_key, 0) + 1
+                    if _AUTO_FRAG_FAIL_COUNTS[_auto_key] >= _AUTO_FRAG_FAIL_STREAK:
+                        _AUTO_FRAG_FAIL_COUNTS[_auto_key] = 0
+                        try:
+                            threading.Thread(target=_auto_frag_maybe_run, kwargs={"reason": "real_fail", "force": True}, daemon=True).start()
+                        except Exception:
+                            pass
                 try:
                     _praw.close()
                 except Exception:
@@ -8092,6 +8116,21 @@ _PROBE_STATS_MAX_LINES = 4000
 _PROBE_STATS_LOCK = threading.Lock()
 # v1.8.13 manual lab: most recent one-shot manual probe (for diagnostics).
 _LAST_MANUAL_PROBE = {"ts": 0, "params": None, "ip": "", "carrier": "", "attempts": []}
+# v1.8.15 startup auto frag test: most recent auto-test round (for diagnostics
+# and the Settings status line). Persisted summary lives in net_config.json
+# under best_combo + auto_frag_last (per carrier); this is the in-memory copy
+# of the latest round, including per-method detail.
+_LAST_AUTO_FRAG_TEST = {"ts": 0, "carrier": "", "enabled": True, "running": False,
+                        "results": [], "selected": None, "checked_at": 0}
+_AUTO_FRAG_LOCK = threading.Lock()
+_AUTO_FRAG_METHODS = [8, 9, 0, 1, 2, 3, 6, 7, -1]  # tcp#8/#9 first, then frag profiles, plain control
+_AUTO_FRAG_ROUNDS = 3
+_AUTO_FRAG_BUDGET_S = 90.0
+_AUTO_FRAG_TTL_S = 1800.0  # 30 min cache, same order as the hembed cache TTL
+_AUTO_FRAG_GAP_S = 0.9
+_AUTO_FRAG_FAIL_STREAK = 3  # consecutive real-path failures on the selected combo -> retest
+_AUTO_FRAG_FAIL_COUNTS = {}
+_AUTO_FRAG_IPS = ["66.254.114.40", "66.254.114.41"]  # .40 first; .41 only if .40 fully fails
 
 
 def _probe_cert_info(tls_sock, host):
@@ -8293,8 +8332,103 @@ def _remember_best_combo(carrier, ip, method):
         pass
 
 
+def _auto_frag_enabled(cfg=None):
+    """Startup auto frag test switch (default on). Off = v1.8.14 behaviour."""
+    try:
+        if cfg is None:
+            cfg = get_net_config()
+        return bool(cfg.get("auto_frag_enabled", True))
+    except Exception:
+        return True
+
+
+def _auto_frag_state_for(carrier):
+    """Public auto_frag_test snapshot for one carrier key (diagnostics/settings)."""
+    try:
+        cfg = get_net_config()
+        c = str(carrier or _resolve_carrier_label(cfg))
+        bc = (cfg.get("best_combo") or {}).get(c) or {}
+        last = (cfg.get("auto_frag_last") or {}).get(c) or {}
+        if _LAST_AUTO_FRAG_TEST.get("carrier") == c and _LAST_AUTO_FRAG_TEST.get("results"):
+            results = list(_LAST_AUTO_FRAG_TEST.get("results") or [])
+            selected = dict(_LAST_AUTO_FRAG_TEST.get("selected") or {}) or None
+            checked_at = int(_LAST_AUTO_FRAG_TEST.get("checked_at") or 0)
+            running = bool(_LAST_AUTO_FRAG_TEST.get("running"))
+        else:
+            results = list(last.get("results") or [])
+            selected = dict(bc) if bc.get("ip") else None
+            checked_at = int(last.get("checked_at") or bc.get("ts") or 0)
+            running = False
+        return {"enabled": _auto_frag_enabled(cfg), "carrier": c, "running": running,
+                "results": results, "selected": selected, "checked_at": checked_at,
+                "best_combo": dict(bc) if bc else None}
+    except Exception:
+        return {"enabled": True, "carrier": str(carrier or ""), "running": False,
+                "results": [], "selected": None, "checked_at": 0, "best_combo": None}
+
+
+def _auto_frag_cache_fresh(carrier, cfg=None):
+    """True when this carrier already has a fresh auto-test result (<30 min)
+    or a fresh all-failed round, so startup/retest triggers can skip."""
+    try:
+        if cfg is None:
+            cfg = get_net_config()
+        c = str(carrier or _resolve_carrier_label(cfg))
+        last = (cfg.get("auto_frag_last") or {}).get(c) or {}
+        ts = int(last.get("checked_at") or 0)
+        if ts and (time.time() - ts) < _AUTO_FRAG_TTL_S:
+            return True
+        bc = (cfg.get("best_combo") or {}).get(c) or {}
+        bts = int(bc.get("ts") or 0)
+        return bool(bts and (time.time() - bts) < _AUTO_FRAG_TTL_S)
+    except Exception:
+        return False
+
+
+def _auto_frag_remember(carrier, ip, method, success, total, results, checked_at):
+    """Persist the auto-test winner (>=2/3) as best_combo + last-round summary.
+    A fully-failed round writes only the summary (negative cache), never a combo."""
+    try:
+        cfg = get_net_config()
+        c = str(carrier)
+        bc = dict(cfg.get("best_combo") or {})
+        lasts = dict(cfg.get("auto_frag_last") or {})
+        lasts[c] = {"checked_at": int(checked_at), "results": list(results or []),
+                    "selected": ({"ip": str(ip), "method": method, "success": int(success),
+                                  "total": int(total), "ts": int(checked_at)} if ip else None)}
+        if ip:
+            bc[c] = {"ip": str(ip), "method": method, "ts": int(checked_at),
+                     "success": int(success), "total": int(total)}
+        set_net_config({"best_combo": bc, "auto_frag_last": lasts})
+    except Exception:
+        pass
+
+
+def _auto_frag_candidate_ips():
+    """Auto-test candidate IPs in DoH order (.40 first). Falls back to the two
+    verified IPs; DoH IPs beyond those two are appended only if present."""
+    out = []
+    try:
+        for ip in _candidate_ips_for_host("www.pornhub.com"):
+            if ip not in out:
+                out.append(ip)
+    except Exception:
+        pass
+    ordered = []
+    for ip in _AUTO_FRAG_IPS:
+        if ip not in ordered:
+            ordered.append(ip)
+    for ip in out:
+        if ip not in ordered:
+            ordered.append(ip)
+    return ordered[:4]
+
+
 def _preferred_combo_for_carrier(carrier=None):
-    """(ip, method) to try first on the real browsing path, if stats support it."""
+    """(ip, method) to try first on the real browsing path, if supported.
+    v1.8.15: an auto-test winner saved in best_combo carries success/total
+    from a >=2/3 round and is honoured directly (tcp#8/#9 included); the
+    legacy matrix-promoted combo still needs >=2 successes in probe stats."""
     try:
         cfg = get_net_config()
         c = str(carrier or _resolve_carrier_label(cfg))
@@ -8302,6 +8436,13 @@ def _preferred_combo_for_carrier(carrier=None):
         ip = str(bc.get("ip") or "")
         method = bc.get("method")
         if ip and method is not None:
+            try:
+                _succ = int(bc.get("success") or 0)
+                _tot = int(bc.get("total") or 0)
+            except Exception:
+                _succ, _tot = 0, 0
+            if _tot >= 3 and _succ >= 2 and _succ * 3 >= _tot * 2:
+                return ip, method
             # Require corroboration: >=2 successes for this combo under this carrier.
             agg = _aggregate_probe_stats(carrier=c)
             for g in agg.get("groups", []):
@@ -8463,6 +8604,117 @@ def probe_manual_frag(ip="", carrier_info=None, rounds=5):
             "attempts": attempts,
             "probe_stats_summary": _aggregate_probe_stats(carrier=carrier),
             "checked_at": int(time.time())}
+
+
+# --- Startup auto frag test (v1.8.15) ---------------------------------------
+# On startup (Shield on, switch on) run ONE background round: for each
+# candidate IP (.40 first), try tcp#8/#9, frag0-3/6/7 and plain, 3 fresh
+# connections each, pick the best by success count then avg success ms.
+# >=2/3 wins and is persisted as that carrier's best_combo (tcp#8/#9 too);
+# .40 having any winner stops the round (no .41, saves burst). A fully
+# failed round writes only a negative-cache summary. Never blocks browsing:
+# the real path keeps its existing fallback order while this runs.
+def _auto_frag_run(carrier=None, reason="startup"):
+    """Run one auto-test round synchronously. Returns the state snapshot."""
+    global _LAST_AUTO_FRAG_TEST
+    with _AUTO_FRAG_LOCK:
+        if _LAST_AUTO_FRAG_TEST.get("running"):
+            return _auto_frag_state_for(carrier or _LAST_AUTO_FRAG_TEST.get("carrier"))
+        _LAST_AUTO_FRAG_TEST["running"] = True
+    _t0 = time.time()
+    _deadline = _t0 + _AUTO_FRAG_BUDGET_S
+    cfg = get_net_config()
+    carrier_key = str(carrier or _resolve_carrier_label(cfg))
+    _LAST_AUTO_FRAG_TEST.update({"carrier": carrier_key, "ts": int(_t0),
+                                 "enabled": _auto_frag_enabled(cfg), "results": [], "selected": None})
+    results = []
+    selected = None
+    try:
+        for _ip in _auto_frag_candidate_ips():
+            if time.time() >= _deadline:
+                break
+            _ip_results = []
+            for _meth in _AUTO_FRAG_METHODS:
+                if time.time() >= _deadline:
+                    break
+                _succ = 0
+                _ok_ms = []
+                _fails = {}
+                _errk = {}
+                for _r in range(_AUTO_FRAG_ROUNDS):
+                    if time.time() >= _deadline:
+                        break
+                    if _r > 0:
+                        time.sleep(_AUTO_FRAG_GAP_S)
+                    _res = _probe_one_attempt(_ip, _meth)
+                    if _res.get("ok"):
+                        _succ += 1
+                        _ok_ms.append(int(_res.get("ms") or 0))
+                    else:
+                        _fs = str(_res.get("failed_stage") or "?")
+                        _fails[_fs] = _fails.get(_fs, 0) + 1
+                        _ek = str(_res.get("error_kind") or "")
+                        if _ek:
+                            _errk[_ek] = _errk.get(_ek, 0) + 1
+                _row = {"ip": _ip, "method": _meth, "success": _succ, "total": _AUTO_FRAG_ROUNDS,
+                        "avg_ms": int(sum(_ok_ms) / len(_ok_ms)) if _ok_ms else None,
+                        "fail_stages": _fails, "error_kinds": _errk}
+                _ip_results.append(_row)
+                results.append(_row)
+            _winners = [r for r in _ip_results if r["success"] >= 2]
+            if _winners:
+                _winners.sort(key=lambda r: (-r["success"], (r["avg_ms"] if r["avg_ms"] is not None else 10 ** 9)))
+                _w = _winners[0]
+                selected = {"ip": _w["ip"], "method": _w["method"], "success": _w["success"],
+                            "total": _w["total"], "ts": int(time.time())}
+                break  # .40 (or this IP) has a winner: stop, do not burn .41
+    except Exception:
+        pass
+    finally:
+        _checked = int(time.time())
+        _LAST_AUTO_FRAG_TEST.update({"running": False, "results": results,
+                                     "selected": selected, "checked_at": _checked, "ts": _checked})
+        if selected:
+            _auto_frag_remember(carrier_key, selected["ip"], selected["method"],
+                                selected["success"], selected["total"], results, _checked)
+        else:
+            _auto_frag_remember(carrier_key, "", None, 0, 0, results, _checked)
+    return _auto_frag_state_for(carrier_key)
+
+
+def _auto_frag_maybe_run(carrier=None, reason="startup", force=False):
+    """Trigger one auto-test round if allowed. Returns True when a round ran
+    (or was already running). Skips when: switch off, Shield off, manual lab
+    enabled (user is hand-tuning), a round is running, or a fresh (<30 min)
+    result exists for this carrier unless forced."""
+    try:
+        cfg = get_net_config()
+        if not _auto_frag_enabled(cfg):
+            return False
+        if not (cfg.get("doh_enabled") or cfg.get("dpi_bypass")):
+            return False
+        try:
+            if _manual_frag_from_config(cfg).get("enabled"):
+                return False
+        except Exception:
+            pass
+        if _LAST_AUTO_FRAG_TEST.get("running"):
+            return True
+        carrier_key = str(carrier or _resolve_carrier_label(cfg))
+        if not force and _auto_frag_cache_fresh(carrier_key, cfg):
+            return False
+        _auto_frag_run(carrier_key, reason=reason)
+        return True
+    except Exception:
+        return False
+
+
+def _auto_frag_kick(reason="startup"):
+    """Fire-and-forget background auto test (startup / carrier change)."""
+    try:
+        threading.Thread(target=_auto_frag_maybe_run, kwargs={"reason": reason}, daemon=True).start()
+    except Exception:
+        pass
 
 
 def _resolve_custom_timed(host, doh_url, budget_s):
@@ -9251,10 +9503,13 @@ def probe_direct_connect(force=False, carrier_info=None):
             _append_probe_attempts(_recs)
             # Only a full primary-matrix success (cert_ok HTTP) counts as a
             # proven combo; liveness/secondary hits must not pollute it.
-            # v1.8.10: new variants (frag#6/#7, tcp#8/#9) are probe-only and
-            # must NOT auto-promote into the real browsing path this version;
-            # promotion stays limited to the proven frag#0-5 methods.
-            _win_rec = next((r for r in _recs if r.get("ok") and r.get("group") == "primary" and isinstance(r.get("method"), int) and 0 <= r["method"] <= 5), None)
+            # v1.8.10: new variants (frag#6/#7, tcp#8/#9) were probe-only and
+            # must NOT auto-promote; promotion stayed limited to frag#0-5.
+            # v1.8.15: the startup auto test is now the promotion path for
+            # tcp#8/#9 (needs >=2/3 in its own round), so a matrix win by any
+            # integer method also records best_combo here; the real path
+            # still corroborates via _preferred_combo_for_carrier (>=2 wins).
+            _win_rec = next((r for r in _recs if r.get("ok") and r.get("group") == "primary" and isinstance(r.get("method"), int)), None)
             if _win_rec:
                 _remember_best_combo(carrier, _win_rec["ip"], _win_rec["method"])
     except Exception as _mexc:
@@ -10102,6 +10357,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     "custom_proxy": str(cfg.get("custom_proxy") or ""),
                     "network_label": str(cfg.get("network_label") or ""),
                     "best_combo": cfg.get("best_combo") or {},
+                    "auto_frag_enabled": _auto_frag_enabled(cfg),
+                    "auto_frag_test": _auto_frag_state_for(_resolve_carrier_label(cfg)),
                     "manual_frag": _manual_frag_from_config(cfg),
                     "carrier": _resolve_carrier_label(cfg),
                     "real_connect": dict(_LAST_REAL_CONNECT),
@@ -10334,6 +10591,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 "custom_proxy": str(ncfg.get("custom_proxy") or ""),
                 "network_label": str(ncfg.get("network_label") or ""),
                 "best_combo": ncfg.get("best_combo") or {},
+                "auto_frag_enabled": _auto_frag_enabled(ncfg),
+                "auto_frag_test": _auto_frag_state_for(_resolve_carrier_label(ncfg)),
                 "manual_frag": _manual_frag_from_config(ncfg),
                 "carrier": _resolve_carrier_label(ncfg),
                 "real_connect": dict(_LAST_REAL_CONNECT),
@@ -10352,6 +10611,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 "custom_proxy": str(ncfg.get("custom_proxy") or ""),
                 "manual_frag": _manual_frag_from_config(ncfg),
                 "swr_enabled": bool(ncfg.get("swr_feed_cache", True)),
+                "auto_frag_enabled": _auto_frag_enabled(ncfg),
+                "auto_frag_test": _auto_frag_state_for(_resolve_carrier_label(ncfg)),
                 "config": ncfg,
             })
 
@@ -10379,6 +10640,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 "manual_frag": _manual_frag_from_config(),
                 "manual_enabled": bool(_manual_frag_from_config().get("enabled")),
                 "manual_probe": dict(_LAST_MANUAL_PROBE),
+                "auto_frag_test": _auto_frag_state_for(),
                 "direct_connect": (_last_net_probe() or probe_direct_connect()),
                 "real_connect": dict(_LAST_REAL_CONNECT),
                 "telecom_tcp9_first": _telecom_tcp9_first_combo(),
@@ -10874,6 +11136,7 @@ def start_embedded_server(data_dir="", port=8765):
         t = threading.Thread(target=srv.serve_forever, name="PHExplorerServer", daemon=True)
         t.start()
         threading.Thread(target=_prewarm_origin_tls, daemon=True).start()
+        _auto_frag_kick("startup")
         _EMBEDDED_SERVER = srv
         return PORT
 
@@ -10940,6 +11203,7 @@ if __name__ == "__main__":
     url_str = f"http://127.0.0.1:{PORT}"
     print(f"Serving PH-Explorer v{APP_VERSION} at {url_str}", flush=True)
     threading.Thread(target=_prewarm_origin_tls, daemon=True).start()
+    _auto_frag_kick("startup")
     if "--open-browser" in sys.argv:
         threading.Timer(0.15, lambda: webbrowser.open(url_str)).start()
     try:

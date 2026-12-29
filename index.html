@@ -5157,7 +5157,7 @@
       <div class="feedback-modal-head">
         <div class="feedback-modal-title" id="appSettingsHeading">
           <span>Explorer Settings</span>
-          <span class="feedback-pill" id="settingsVerBadge">v1.8.14</span>
+          <span class="feedback-pill" id="settingsVerBadge">v1.8.15</span>
         </div>
         <button type="button" class="pbtn" id="closeAppSettingsBtn" title="Close">&times;</button>
       </div>
@@ -5317,6 +5317,13 @@
           </label>
         </div>
         <div class="pref-row-inline">
+          <label style="display:flex; align-items:flex-start; gap:8px; font-size:12.8px; cursor:pointer; flex:1;">
+            <input type="checkbox" id="prefAutoFragToggle" checked style="margin-top:2px; width:15px; height:15px; accent-color:var(--accent);" />
+            <span><strong>Auto-test fragmentation on startup</strong> — tests which split works on this network, then uses it automatically</span>
+          </label>
+        </div>
+        <div id="prefAutoFragStatus" style="font-size:11.5px; color:var(--text-muted); line-height:1.55; white-space:pre-wrap;"></div>
+        <div class="pref-row-inline">
           <label style="display:flex; align-items:center; gap:8px; font-size:12.8px; cursor:pointer;">
             <input type="checkbox" id="prefAutoMiniPlayerToggle" checked style="width:15px; height:15px; accent-color:var(--accent);" />
             <span>Keep Playing in Floating Mini-Player when Browsing Away</span>
@@ -5436,7 +5443,7 @@
         <div class="pref-title">Updates &amp; Releases</div>
         <div class="pref-row-inline">
           <div style="font-size:12.5px; color:#d4d4df;" id="settingsUpdateStatusText">
-            Running <strong>v1.8.14</strong>
+            Running <strong>v1.8.15</strong>
           </div>
           <div style="display:flex; gap:6px; align-items:center;">
             <button type="button" class="ui-btn" id="manualCheckUpdateBtn" style="height:30px; font-size:12px;">Check for Updates</button>
@@ -7757,7 +7764,7 @@
     /* ======================================================================
        v1.7.1: PREFERENCES, SIDE DRAWER, SETTINGS, HISTORY, COLLECTIONS & UPDATES
        ====================================================================== */
-    let APP_VERSION = "1.8.14";
+    let APP_VERSION = "1.8.15";
     const GITHUB_RELEASES_URL = "https://github.com/Ultron20U/PH-Explorer/releases/latest";
     const WATCH_HISTORY_KEY = "phx_watch_history";
     const SEARCH_HISTORY_KEY = "phx_search_history";
@@ -7818,6 +7825,15 @@
           userPrefs.manualFrag = pheNormalizeManualFrag(h.manual_frag);
           if (typeof pheSyncManualFragUI === "function") pheSyncManualFragUI();
         }
+        if (typeof h.auto_frag_enabled === "boolean") {
+          userPrefs.autoFragEnabled = h.auto_frag_enabled;
+          const autoTg = document.getElementById("prefAutoFragToggle");
+          if (autoTg) autoTg.checked = h.auto_frag_enabled;
+        }
+        if (h.auto_frag_test && typeof h.auto_frag_test === "object") {
+          if (typeof lastAutoFragTest !== "undefined") lastAutoFragTest = h.auto_frag_test;
+          if (typeof pheSyncAutoFragUI === "function") pheSyncAutoFragUI();
+        }
         if (typeof h.custom_proxy === "string") {
           userPrefs.customProxy = h.custom_proxy;
           const pxInp = document.getElementById("prefCustomProxyInput");
@@ -7877,6 +7893,7 @@
       showContinueWatching: localStorage.getItem("phx_continue_watching") !== "0",
       dohEnabled: false,
       dpiBypass: false,
+      autoFragEnabled: true,
       customProxy: "", networkLabel: "",
       customDohUrl: "https://82sew1c85i.cloudflare-gateway.com/dns-query",
       manualFrag: { enabled: false, mode: "tcp", segments: 2, strategy: "sni_even", delays_ms: [300] },
@@ -7924,6 +7941,14 @@
     PHE_ZH_DICT["Delay after segment 2 (ms):"] = "第 2 段后延迟（毫秒）：";
     PHE_ZH_DICT["Delay after segment 3 (ms):"] = "第 3 段后延迟（毫秒）：";
     PHE_ZH_DICT["Delay after segment 4 (ms):"] = "第 4 段后延迟（毫秒）：";
+    PHE_ZH_DICT["Auto-test fragmentation on startup"] = "启动时自动测试分片";
+    PHE_ZH_DICT["— tests which split works on this network, then uses it automatically"] = "— 自动测出当前网络能通的分片方式，然后自动使用";
+    PHE_ZH_DICT["Auto-selected:"] = "自动选择：";
+    PHE_ZH_DICT["Not tested yet — will auto-test on startup"] = "尚未测试——启动时会自动测试";
+    PHE_ZH_DICT["Auto-test running..."] = "自动测试进行中…";
+    PHE_ZH_DICT["No method passed — using default rotation"] = "未测通，走默认轮换";
+    PHE_ZH_DICT["Auto-test fragmentation on startup enabled"] = "启动自动测试分片已开启";
+    PHE_ZH_DICT["Auto-test fragmentation on startup disabled"] = "启动自动测试分片已关闭";
     let PHE_LANG = pheResolveLang();
     function pheT(en) {
       if (PHE_LANG !== "zh" || en == null) return en;
@@ -8128,6 +8153,32 @@
       const modeTxt = m.mode === "record" ? pheT("TLS record split") : pheT("TCP segment split");
       const stratTxt = m.strategy === "first1_sni_even" ? pheT("1-byte first segment, then SNI") : (m.strategy === "whole_even" ? pheT("Split whole ClientHello evenly") : pheT("Split evenly inside SNI"));
       return (m.enabled ? pheT("Manual ON") : pheT("Manual OFF")) + " · " + modeTxt + " · " + m.segments + " " + pheT("segments") + " · " + stratTxt + " · " + pheT("delays") + " " + m.delays_ms.join("/") + "ms";
+    }
+    /* ===== Startup auto frag test (v1.8.15) ===== */
+    let lastAutoFragTest = null;
+    function pheAutoFragStatusText(st) {
+      if (!st || typeof st !== "object") return pheT("Not tested yet — will auto-test on startup");
+      if (st.running) return pheT("Auto-test running...");
+      const sel = st.selected;
+      if (sel && sel.ip && sel.method !== null && sel.method !== undefined) {
+        let when = "";
+        const ts = Number(sel.ts || st.checked_at || 0);
+        if (ts) {
+          const d = new Date(ts * 1000);
+          const pad2 = (n) => String(n).padStart(2, "0");
+          when = " · " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+        }
+        const sc = (typeof sel.success === "number" && typeof sel.total === "number") ? " · " + sel.success + "/" + sel.total : "";
+        return pheT("Auto-selected:") + " " + pheMethodLabel(sel.method) + " @ " + sel.ip + sc + when;
+      }
+      if (st.checked_at) return pheT("No method passed — using default rotation");
+      return pheT("Not tested yet — will auto-test on startup");
+    }
+    function pheSyncAutoFragUI() {
+      const tg = document.getElementById("prefAutoFragToggle");
+      if (tg) tg.checked = Boolean(userPrefs.autoFragEnabled);
+      const stEl = document.getElementById("prefAutoFragStatus");
+      if (stEl) stEl.textContent = pheAutoFragStatusText(lastAutoFragTest);
     }
     async function pheSaveManualFrag(fromUI, toastMsg) {
       const mp = fromUI ? pheManualFragFromUI() : pheNormalizeManualFrag(userPrefs.manualFrag);
@@ -8939,6 +8990,7 @@
           manual_frag: (typeof pheNormalizeManualFrag === "function") ? pheNormalizeManualFrag(userPrefs.manualFrag) : userPrefs.manualFrag,
           manual_enabled: Boolean(userPrefs.manualFrag && userPrefs.manualFrag.enabled),
           manual_probe: (typeof lastManualProbeResult !== "undefined" && lastManualProbeResult) ? lastManualProbeResult : "not run yet (tap Probe current parameters)",
+          auto_frag_test: (typeof lastAutoFragTest !== "undefined" && lastAutoFragTest) ? lastAutoFragTest : "not run yet (auto-test on startup)",
           real_connect: (typeof lastRealConnect !== "undefined" && lastRealConnect) ? lastRealConnect : null,
           telecom_tcp9_first: (typeof lastTelecomTcp9First !== "undefined" && lastTelecomTcp9First) ? lastTelecomTcp9First : null,
         },
@@ -9000,6 +9052,7 @@
       const dpiT = document.getElementById("prefDpiBypassToggle");
       if (dpiT) dpiT.checked = userPrefs.dpiBypass;
       if (typeof pheSyncManualFragUI === "function") pheSyncManualFragUI();
+      if (typeof pheSyncAutoFragUI === "function") pheSyncAutoFragUI();
       const pxInp = document.getElementById("prefCustomProxyInput");
       if (pxInp) pxInp.value = userPrefs.customProxy || "";
       const netSel = document.getElementById("prefNetworkLabelSelect");
@@ -13407,6 +13460,8 @@
         if (data.manual_frag && typeof data.manual_frag === "object" && typeof pheNormalizeManualFrag === "function") userPrefs.manualFrag = pheNormalizeManualFrag(data.manual_frag);
         if (data.real_connect && typeof data.real_connect === "object") lastRealConnect = data.real_connect;
         if (data.telecom_tcp9_first) lastTelecomTcp9First = data.telecom_tcp9_first;
+        if (typeof data.auto_frag_enabled === "boolean") userPrefs.autoFragEnabled = data.auto_frag_enabled;
+        if (data.auto_frag_test && typeof data.auto_frag_test === "object") lastAutoFragTest = data.auto_frag_test;
         const netSelSync = document.getElementById("prefNetworkLabelSelect");
         if (netSelSync && typeof data.network_label === "string") netSelSync.value = data.network_label || "";
         if (typeof data.doh_url === "string" && data.doh_url) userPrefs.customDohUrl = data.doh_url;
@@ -13415,6 +13470,7 @@
         const dpiT = document.getElementById("prefDpiBypassToggle");
         if (dpiT) dpiT.checked = userPrefs.dpiBypass;
         if (typeof pheSyncManualFragUI === "function") pheSyncManualFragUI();
+        if (typeof pheSyncAutoFragUI === "function") pheSyncAutoFragUI();
         const pxInp = document.getElementById("prefCustomProxyInput");
         if (pxInp) pxInp.value = userPrefs.customProxy;
         const dohInp2 = document.getElementById("prefCustomDohInput");
@@ -13460,6 +13516,18 @@
         want ? pheT("Anti-DPI TLS SNI Packet Split enabled") : pheT("Anti-DPI Packet Split disabled")
       );
     });
+
+    const prefAutoFragToggleEl = document.getElementById("prefAutoFragToggle");
+    if (prefAutoFragToggleEl) {
+      prefAutoFragToggleEl.addEventListener("change", async (e) => {
+        const want = Boolean(e.target.checked);
+        userPrefs.autoFragEnabled = want;
+        await applyNetConfigUpdate(
+          { auto_frag_enabled: want },
+          want ? pheT("Auto-test fragmentation on startup enabled") : pheT("Auto-test fragmentation on startup disabled")
+        );
+      });
+    }
 
     document.getElementById("prefSaveProxyBtn").addEventListener("click", async () => {
       const val = (document.getElementById("prefCustomProxyInput").value || "").trim();

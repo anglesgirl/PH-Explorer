@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.15"
+APP_VERSION = "1.8.16"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -467,6 +467,8 @@ def get_net_config():
             "best_combo": {},
             "auto_frag_enabled": True,
             "auto_frag_last": {},
+            "quick_frag_last": {},
+            "deep_frag_last": {},
             "manual_frag": _normalize_manual_frag(None),
         }
         if os.path.isfile(p):
@@ -493,6 +495,10 @@ def get_net_config():
                     cfg["auto_frag_enabled"] = bool(d.get("auto_frag_enabled", True))
                     _al = d.get("auto_frag_last")
                     cfg["auto_frag_last"] = _al if isinstance(_al, dict) else {}
+                    _ql = d.get("quick_frag_last")
+                    cfg["quick_frag_last"] = _ql if isinstance(_ql, dict) else {}
+                    _dl = d.get("deep_frag_last")
+                    cfg["deep_frag_last"] = _dl if isinstance(_dl, dict) else {}
                     cfg["manual_frag"] = _normalize_manual_frag(d.get("manual_frag"))
             except Exception:
                 pass
@@ -537,6 +543,10 @@ def set_net_config(updates):
         cur["auto_frag_enabled"] = bool(updates["auto_frag_enabled"])
     if "auto_frag_last" in updates and isinstance(updates.get("auto_frag_last"), dict):
         cur["auto_frag_last"] = updates["auto_frag_last"]
+    if "quick_frag_last" in updates and isinstance(updates.get("quick_frag_last"), dict):
+        cur["quick_frag_last"] = updates["quick_frag_last"]
+    if "deep_frag_last" in updates and isinstance(updates.get("deep_frag_last"), dict):
+        cur["deep_frag_last"] = updates["deep_frag_last"]
     if "manual_frag" in updates:
         # Merge with the saved manual params so partial updates (e.g. only
         # toggling enabled) keep the other fields; then sanitize.
@@ -8120,14 +8130,39 @@ _LAST_MANUAL_PROBE = {"ts": 0, "params": None, "ip": "", "carrier": "", "attempt
 # and the Settings status line). Persisted summary lives in net_config.json
 # under best_combo + auto_frag_last (per carrier); this is the in-memory copy
 # of the latest round, including per-method detail.
+# v1.8.16 two-tier split: startup runs only the QUICK round (1 try per method,
+# ~15s budget, first success wins immediately); the DEEP round (3 tries,
+# ~90s) runs only when the user taps the deep-test button after a quick
+# failure. Quick failures never write the 30-min negative cache, so Retry /
+# a real-path fail streak can trigger a fresh quick round right away.
 _LAST_AUTO_FRAG_TEST = {"ts": 0, "carrier": "", "enabled": True, "running": False,
-                        "results": [], "selected": None, "checked_at": 0}
+                        "results": [], "selected": None, "checked_at": 0,
+                        "kind": "", "reason": "", "duration_ms": 0,
+                        "progress": {"done": 0, "total": 0, "current": ""},
+                        "cancel_requested": False, "failure_hint": ""}
+_LAST_QUICK_FRAG_TEST = {"ts": 0, "carrier": "", "enabled": True, "running": False,
+                         "results": [], "selected": None, "checked_at": 0,
+                         "kind": "quick", "reason": "", "duration_ms": 0,
+                         "progress": {"done": 0, "total": 0, "current": ""},
+                         "cancel_requested": False, "failure_hint": ""}
+_LAST_DEEP_FRAG_TEST = {"ts": 0, "carrier": "", "enabled": True, "running": False,
+                        "results": [], "selected": None, "checked_at": 0,
+                        "kind": "deep", "reason": "", "duration_ms": 0,
+                        "progress": {"done": 0, "total": 0, "current": ""},
+                        "cancel_requested": False, "failure_hint": ""}
 _AUTO_FRAG_LOCK = threading.Lock()
 _AUTO_FRAG_METHODS = [8, 9, 0, 1, 2, 3, 6, 7, -1]  # tcp#8/#9 first, then frag profiles, plain control
 _AUTO_FRAG_ROUNDS = 3
 _AUTO_FRAG_BUDGET_S = 90.0
 _AUTO_FRAG_TTL_S = 1800.0  # 30 min cache, same order as the hembed cache TTL
 _AUTO_FRAG_GAP_S = 0.9
+_QUICK_FRAG_METHODS = [8, 9, 2, 3, 0, 1, -1]  # historical hit order on .40
+_QUICK_FRAG_BUDGET_S = 18.0
+_QUICK_FRAG_GAP_S = 0.15
+_DEEP_FRAG_METHODS = [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+_DEEP_FRAG_ROUNDS = 3
+_DEEP_FRAG_BUDGET_S = 90.0
+_DEEP_FRAG_GAP_S = 0.4
 _AUTO_FRAG_FAIL_STREAK = 3  # consecutive real-path failures on the selected combo -> retest
 _AUTO_FRAG_FAIL_COUNTS = {}
 _AUTO_FRAG_IPS = ["66.254.114.40", "66.254.114.41"]  # .40 first; .41 only if .40 fully fails
@@ -8342,29 +8377,71 @@ def _auto_frag_enabled(cfg=None):
         return True
 
 
-def _auto_frag_state_for(carrier):
-    """Public auto_frag_test snapshot for one carrier key (diagnostics/settings)."""
+def _auto_frag_state_for(carrier=None):
+    """Public auto_frag_test snapshot for one carrier key (diagnostics/settings).
+    v1.8.16: also carries kind/source, progress, duration_ms, failure_hint and
+    quick_failed so the UI can show the quick-fail -> deep-test prompt."""
     try:
         cfg = get_net_config()
         c = str(carrier or _resolve_carrier_label(cfg))
         bc = (cfg.get("best_combo") or {}).get(c) or {}
         last = (cfg.get("auto_frag_last") or {}).get(c) or {}
-        if _LAST_AUTO_FRAG_TEST.get("carrier") == c and _LAST_AUTO_FRAG_TEST.get("results"):
+        qlast = (cfg.get("quick_frag_last") or {}).get(c) or {}
+        dlast = (cfg.get("deep_frag_last") or {}).get(c) or {}
+        if _LAST_AUTO_FRAG_TEST.get("carrier") == c and (_LAST_AUTO_FRAG_TEST.get("results") or _LAST_AUTO_FRAG_TEST.get("running")):
             results = list(_LAST_AUTO_FRAG_TEST.get("results") or [])
             selected = dict(_LAST_AUTO_FRAG_TEST.get("selected") or {}) or None
             checked_at = int(_LAST_AUTO_FRAG_TEST.get("checked_at") or 0)
             running = bool(_LAST_AUTO_FRAG_TEST.get("running"))
+            kind = str(_LAST_AUTO_FRAG_TEST.get("kind") or "")
+            reason = str(_LAST_AUTO_FRAG_TEST.get("reason") or "")
+            duration_ms = int(_LAST_AUTO_FRAG_TEST.get("duration_ms") or 0)
+            progress = dict(_LAST_AUTO_FRAG_TEST.get("progress") or {})
+            failure_hint = str(_LAST_AUTO_FRAG_TEST.get("failure_hint") or "")
         else:
             results = list(last.get("results") or [])
             selected = dict(bc) if bc.get("ip") else None
             checked_at = int(last.get("checked_at") or bc.get("ts") or 0)
             running = False
+            kind = str(last.get("kind") or bc.get("source") or "")
+            reason = str(last.get("reason") or "")
+            duration_ms = int(last.get("duration_ms") or 0)
+            progress = {"done": 0, "total": 0, "current": ""}
+            failure_hint = str(last.get("failure_hint") or qlast.get("failure_hint") or "")
+        quick_failed = bool(
+            (qlast.get("checked_at") and not qlast.get("selected"))
+            or (kind == "quick" and checked_at and not selected and results)
+        )
+        # Prefer the in-memory latest quick/deep rounds when they match carrier.
+        if _LAST_QUICK_FRAG_TEST.get("carrier") == c and (_LAST_QUICK_FRAG_TEST.get("results") or _LAST_QUICK_FRAG_TEST.get("checked_at")):
+            qlast = {"checked_at": int(_LAST_QUICK_FRAG_TEST.get("checked_at") or 0),
+                     "results": list(_LAST_QUICK_FRAG_TEST.get("results") or []),
+                     "selected": dict(_LAST_QUICK_FRAG_TEST.get("selected") or {}) or None,
+                     "reason": str(_LAST_QUICK_FRAG_TEST.get("reason") or ""),
+                     "duration_ms": int(_LAST_QUICK_FRAG_TEST.get("duration_ms") or 0),
+                     "failure_hint": str(_LAST_QUICK_FRAG_TEST.get("failure_hint") or "")}
+            quick_failed = bool(qlast.get("checked_at") and not qlast.get("selected"))
+        if _LAST_DEEP_FRAG_TEST.get("carrier") == c and (_LAST_DEEP_FRAG_TEST.get("results") or _LAST_DEEP_FRAG_TEST.get("checked_at")):
+            dlast = {"checked_at": int(_LAST_DEEP_FRAG_TEST.get("checked_at") or 0),
+                     "results": list(_LAST_DEEP_FRAG_TEST.get("results") or []),
+                     "selected": dict(_LAST_DEEP_FRAG_TEST.get("selected") or {}) or None,
+                     "reason": str(_LAST_DEEP_FRAG_TEST.get("reason") or ""),
+                     "duration_ms": int(_LAST_DEEP_FRAG_TEST.get("duration_ms") or 0),
+                     "failure_hint": str(_LAST_DEEP_FRAG_TEST.get("failure_hint") or "")}
         return {"enabled": _auto_frag_enabled(cfg), "carrier": c, "running": running,
                 "results": results, "selected": selected, "checked_at": checked_at,
-                "best_combo": dict(bc) if bc else None}
+                "best_combo": dict(bc) if bc else None,
+                "kind": kind, "source": kind, "reason": reason,
+                "duration_ms": duration_ms, "progress": progress,
+                "failure_hint": failure_hint, "quick_failed": quick_failed,
+                "quick_test": qlast or None, "deep_test": dlast or None}
     except Exception:
         return {"enabled": True, "carrier": str(carrier or ""), "running": False,
-                "results": [], "selected": None, "checked_at": 0, "best_combo": None}
+                "results": [], "selected": None, "checked_at": 0, "best_combo": None,
+                "kind": "", "source": "", "reason": "", "duration_ms": 0,
+                "progress": {"done": 0, "total": 0, "current": ""},
+                "failure_hint": "", "quick_failed": False,
+                "quick_test": None, "deep_test": None}
 
 
 def _auto_frag_cache_fresh(carrier, cfg=None):
@@ -8387,7 +8464,9 @@ def _auto_frag_cache_fresh(carrier, cfg=None):
 
 def _auto_frag_remember(carrier, ip, method, success, total, results, checked_at):
     """Persist the auto-test winner (>=2/3) as best_combo + last-round summary.
-    A fully-failed round writes only the summary (negative cache), never a combo."""
+    A fully-failed round writes only the summary (negative cache), never a combo.
+    v1.8.16: kept for the legacy deep path; quick rounds use
+    _frag_round_remember instead (no long negative cache on quick failure)."""
     try:
         cfg = get_net_config()
         c = str(carrier)
@@ -8400,6 +8479,65 @@ def _auto_frag_remember(carrier, ip, method, success, total, results, checked_at
             bc[c] = {"ip": str(ip), "method": method, "ts": int(checked_at),
                      "success": int(success), "total": int(total)}
         set_net_config({"best_combo": bc, "auto_frag_last": lasts})
+    except Exception:
+        pass
+
+
+def _frag_failure_hint(results):
+    """One-line Chinese-friendly failure hint code from aggregated fail stages:
+    tls_reset / tcp_refused / timeout / mixed. Stored in diagnostics."""
+    try:
+        stages = {}
+        kinds = {}
+        for r in results or []:
+            for k, v in (r.get("fail_stages") or {}).items():
+                stages[k] = stages.get(k, 0) + int(v or 0)
+            for k, v in (r.get("error_kinds") or {}).items():
+                kinds[k] = kinds.get(k, 0) + int(v or 0)
+        if kinds.get("reset") and stages.get("tls", 0) >= kinds.get("reset", 0) * 0.6:
+            return "tls_reset"
+        if stages.get("tcp", 0) and kinds.get("refused", 0) >= stages.get("tcp", 0) * 0.6:
+            return "tcp_refused"
+        if kinds.get("timeout"):
+            return "timeout"
+        if stages.get("tls"):
+            return "tls_reset"
+        if stages.get("tcp"):
+            return "tcp_refused"
+        return "blocked"
+    except Exception:
+        return "blocked"
+
+
+def _frag_round_remember(carrier, kind, selected, results, checked_at, reason, duration_ms, failure_hint):
+    """Persist one quick/deep round. kind='quick'|'deep'.
+    Winner -> best_combo (+auto_frag_last compat pointer). Quick failure ->
+    quick_frag_last + auto_frag_last pointer ONLY (no 30-min negative cache,
+    no combo change). Deep failure -> deep_frag_last + auto_frag_last."""
+    try:
+        cfg = get_net_config()
+        c = str(carrier)
+        bc = dict(cfg.get("best_combo") or {})
+        lasts = dict(cfg.get("auto_frag_last") or {})
+        qlasts = dict(cfg.get("quick_frag_last") or {})
+        dlasts = dict(cfg.get("deep_frag_last") or {})
+        entry = {"checked_at": int(checked_at), "results": list(results or []),
+                 "selected": dict(selected) if selected else None,
+                 "kind": str(kind), "reason": str(reason or ""),
+                 "duration_ms": int(duration_ms or 0),
+                 "failure_hint": str(failure_hint or "")}
+        lasts[c] = dict(entry)
+        if kind == "quick":
+            qlasts[c] = dict(entry)
+        elif kind == "deep":
+            dlasts[c] = dict(entry)
+        if selected and selected.get("ip"):
+            bc[c] = {"ip": str(selected["ip"]), "method": selected.get("method"),
+                     "ts": int(checked_at), "success": int(selected.get("success") or 0),
+                     "total": int(selected.get("total") or 0),
+                     "source": str(kind)}
+        set_net_config({"best_combo": bc, "auto_frag_last": lasts,
+                        "quick_frag_last": qlasts, "deep_frag_last": dlasts})
     except Exception:
         pass
 
@@ -8428,7 +8566,9 @@ def _preferred_combo_for_carrier(carrier=None):
     """(ip, method) to try first on the real browsing path, if supported.
     v1.8.15: an auto-test winner saved in best_combo carries success/total
     from a >=2/3 round and is honoured directly (tcp#8/#9 included); the
-    legacy matrix-promoted combo still needs >=2 successes in probe stats."""
+    legacy matrix-promoted combo still needs >=2 successes in probe stats.
+    v1.8.16: a quick-test winner (1/1, optionally confirmed to 2/2) is also
+    honoured directly; source='quick' with success>=1 qualifies."""
     try:
         cfg = get_net_config()
         c = str(carrier or _resolve_carrier_label(cfg))
@@ -8442,6 +8582,10 @@ def _preferred_combo_for_carrier(carrier=None):
             except Exception:
                 _succ, _tot = 0, 0
             if _tot >= 3 and _succ >= 2 and _succ * 3 >= _tot * 2:
+                return ip, method
+            if str(bc.get("source") or "") == "quick" and _succ >= 1 and _tot >= 1:
+                return ip, method
+            if str(bc.get("source") or "") == "deep" and _tot >= 3 and _succ >= 2 and _succ * 3 >= _tot * 2:
                 return ip, method
             # Require corroboration: >=2 successes for this combo under this carrier.
             agg = _aggregate_probe_stats(carrier=c)
@@ -8606,87 +8750,207 @@ def probe_manual_frag(ip="", carrier_info=None, rounds=5):
             "checked_at": int(time.time())}
 
 
-# --- Startup auto frag test (v1.8.15) ---------------------------------------
-# On startup (Shield on, switch on) run ONE background round: for each
-# candidate IP (.40 first), try tcp#8/#9, frag0-3/6/7 and plain, 3 fresh
-# connections each, pick the best by success count then avg success ms.
-# >=2/3 wins and is persisted as that carrier's best_combo (tcp#8/#9 too);
-# .40 having any winner stops the round (no .41, saves burst). A fully
-# failed round writes only a negative-cache summary. Never blocks browsing:
-# the real path keeps its existing fallback order while this runs.
-def _auto_frag_run(carrier=None, reason="startup"):
-    """Run one auto-test round synchronously. Returns the state snapshot."""
-    global _LAST_AUTO_FRAG_TEST
+# --- Two-tier frag test (v1.8.16): QUICK on startup, DEEP on demand --------
+# QUICK: .40 first, methods [8,9,2,3,0,1,-1] x1 fresh connection each, 0.15s
+# gap, 18s budget, tight per-attempt timeouts. First success wins at once
+# (one optional confirm try -> 2/2), persists as best_combo(source=quick)
+# and stops. .40 all-fail -> same quick pass on .41. Quick all-fail writes
+# NO 30-min negative cache: only quick_frag_last + the auto pointer, so the
+# home Retry button / a real-path fail streak can re-run quick immediately.
+# DEEP: only from the explicit deep-test button. Methods [-1,0..9] (+manual
+# when the lab is enabled) x3 per IP, .40 winner stops before .41, 90s
+# budget, progress + cancel. Winner needs >=2/3 -> best_combo(source=deep).
+# Startup/carrier-change/fail-streak triggers run QUICK only, never deep.
+def _frag_store_for_kind(kind):
+    if kind == "quick":
+        return _LAST_QUICK_FRAG_TEST
+    if kind == "deep":
+        return _LAST_DEEP_FRAG_TEST
+    return _LAST_AUTO_FRAG_TEST
+
+
+def _frag_round_run(kind, carrier=None, reason="startup", cancel_flag=None):
+    """Run one quick or deep round synchronously. Returns state snapshot."""
+    global _LAST_AUTO_FRAG_TEST, _LAST_QUICK_FRAG_TEST, _LAST_DEEP_FRAG_TEST
+    kind = "deep" if str(kind or "").lower() == "deep" else "quick"
+    store = _frag_store_for_kind(kind)
     with _AUTO_FRAG_LOCK:
         if _LAST_AUTO_FRAG_TEST.get("running"):
             return _auto_frag_state_for(carrier or _LAST_AUTO_FRAG_TEST.get("carrier"))
         _LAST_AUTO_FRAG_TEST["running"] = True
+        _LAST_AUTO_FRAG_TEST["cancel_requested"] = False
+        _LAST_QUICK_FRAG_TEST["cancel_requested"] = False
+        _LAST_DEEP_FRAG_TEST["cancel_requested"] = False
+        store["running"] = True
+        store["cancel_requested"] = False
     _t0 = time.time()
-    _deadline = _t0 + _AUTO_FRAG_BUDGET_S
+    if kind == "quick":
+        _budget = _QUICK_FRAG_BUDGET_S; _gap = _QUICK_FRAG_GAP_S
+        _methods = list(_QUICK_FRAG_METHODS); _rounds = 1
+        _tcp_to = 2.0; _tls_to = 2.5
+    else:
+        _budget = _DEEP_FRAG_BUDGET_S; _gap = _DEEP_FRAG_GAP_S
+        _methods = list(_DEEP_FRAG_METHODS); _rounds = _DEEP_FRAG_ROUNDS
+        _tcp_to = 3.0; _tls_to = 3.5
+    _deadline = _t0 + _budget
     cfg = get_net_config()
     carrier_key = str(carrier or _resolve_carrier_label(cfg))
-    _LAST_AUTO_FRAG_TEST.update({"carrier": carrier_key, "ts": int(_t0),
-                                 "enabled": _auto_frag_enabled(cfg), "results": [], "selected": None})
+    _manual_enabled = False
+    _mp = None
+    try:
+        _mp = _manual_frag_from_config(cfg)
+        _manual_enabled = bool(_mp.get("enabled"))
+    except Exception:
+        pass
+    if kind == "deep" and _manual_enabled:
+        _methods = _methods + ["manual"]
+    _ips = _auto_frag_candidate_ips()
+    _total_units = len(_ips) * len(_methods) * _rounds
+    _done = 0
+    _base = {"carrier": carrier_key, "ts": int(_t0), "enabled": _auto_frag_enabled(cfg),
+             "kind": kind, "reason": str(reason or ""), "results": [], "selected": None,
+             "checked_at": 0, "duration_ms": 0, "failure_hint": "",
+             "progress": {"done": 0, "total": _total_units, "current": ""},
+             "cancel_requested": False}
+    store.update(_base)
+    _LAST_AUTO_FRAG_TEST.update(_base)
     results = []
     selected = None
+    _cancelled = False
     try:
-        for _ip in _auto_frag_candidate_ips():
+        for _ip in _ips:
+            if selected or _cancelled:
+                break
             if time.time() >= _deadline:
                 break
             _ip_results = []
-            for _meth in _AUTO_FRAG_METHODS:
+            for _meth in _methods:
+                if selected or _cancelled:
+                    break
                 if time.time() >= _deadline:
                     break
-                _succ = 0
-                _ok_ms = []
-                _fails = {}
-                _errk = {}
-                for _r in range(_AUTO_FRAG_ROUNDS):
+                if _meth == "manual":
+                    _mlabel = "manual"
+                elif _meth in (8, 9):
+                    _mlabel = "tcp#" + str(_meth)
+                elif _meth == -1:
+                    _mlabel = "plain"
+                else:
+                    _mlabel = "frag#" + str(_meth)
+                _label = _ip + " " + _mlabel
+                store["progress"] = {"done": _done, "total": _total_units, "current": _label}
+                _LAST_AUTO_FRAG_TEST["progress"] = dict(store["progress"])
+                _succ = 0; _tot = 0; _ok_ms = []; _fails = {}; _errk = {}
+                for _r in range(_rounds):
                     if time.time() >= _deadline:
                         break
+                    if cancel_flag is not None:
+                        try:
+                            if cancel_flag.get("cancel"):
+                                _cancelled = True; break
+                        except Exception:
+                            pass
+                    if store.get("cancel_requested"):
+                        _cancelled = True; break
                     if _r > 0:
-                        time.sleep(_AUTO_FRAG_GAP_S)
-                    _res = _probe_one_attempt(_ip, _meth)
+                        time.sleep(_gap)
+                    _tot += 1; _done += 1
+                    store["progress"] = {"done": _done, "total": _total_units, "current": _label}
+                    _LAST_AUTO_FRAG_TEST["progress"] = dict(store["progress"])
+                    if _meth == "manual":
+                        _res = _probe_one_attempt(_ip, "manual", manual_params=_mp, tcp_timeout=_tcp_to, tls_timeout=_tls_to)
+                    else:
+                        _res = _probe_one_attempt(_ip, _meth, tcp_timeout=_tcp_to, tls_timeout=_tls_to)
                     if _res.get("ok"):
-                        _succ += 1
-                        _ok_ms.append(int(_res.get("ms") or 0))
+                        _succ += 1; _ok_ms.append(int(_res.get("ms") or 0))
                     else:
                         _fs = str(_res.get("failed_stage") or "?")
                         _fails[_fs] = _fails.get(_fs, 0) + 1
                         _ek = str(_res.get("error_kind") or "")
                         if _ek:
                             _errk[_ek] = _errk.get(_ek, 0) + 1
-                _row = {"ip": _ip, "method": _meth, "success": _succ, "total": _AUTO_FRAG_ROUNDS,
+                    if kind == "quick" and _succ >= 1 and _r == 0:
+                        # Optional fast confirm: one more try, still inside budget.
+                        if time.time() < _deadline and not store.get("cancel_requested"):
+                            time.sleep(_gap)
+                            _res2 = _probe_one_attempt(_ip, _meth, tcp_timeout=_tcp_to, tls_timeout=_tls_to)
+                            _tot += 1; _done += 1
+                            if _res2.get("ok"):
+                                _succ += 1; _ok_ms.append(int(_res2.get("ms") or 0))
+                            else:
+                                _fs = str(_res2.get("failed_stage") or "?")
+                                _fails[_fs] = _fails.get(_fs, 0) + 1
+                                _ek = str(_res2.get("error_kind") or "")
+                                if _ek:
+                                    _errk[_ek] = _errk.get(_ek, 0) + 1
+                        break
+                _row = {"ip": _ip, "method": _meth, "success": _succ, "total": _tot,
                         "avg_ms": int(sum(_ok_ms) / len(_ok_ms)) if _ok_ms else None,
                         "fail_stages": _fails, "error_kinds": _errk}
-                _ip_results.append(_row)
-                results.append(_row)
-            _winners = [r for r in _ip_results if r["success"] >= 2]
-            if _winners:
-                _winners.sort(key=lambda r: (-r["success"], (r["avg_ms"] if r["avg_ms"] is not None else 10 ** 9)))
-                _w = _winners[0]
-                selected = {"ip": _w["ip"], "method": _w["method"], "success": _w["success"],
-                            "total": _w["total"], "ts": int(time.time())}
-                break  # .40 (or this IP) has a winner: stop, do not burn .41
+                _ip_results.append(_row); results.append(_row)
+                if kind == "quick":
+                    if _succ >= 1:
+                        selected = {"ip": _ip, "method": _meth, "success": _succ,
+                                    "total": _tot, "ts": int(time.time()), "source": "quick"}
+                        break
+                else:
+                    # Deep: keep scanning this IP's methods, select at IP end.
+                    pass
+            if kind == "deep" and not selected and not _cancelled:
+                _winners = [r for r in _ip_results if r["total"] >= 2 and r["success"] >= 2 and r["success"] * 3 >= r["total"] * 2]
+                if _winners:
+                    _winners.sort(key=lambda r: (-r["success"], (r["avg_ms"] if r["avg_ms"] is not None else 10 ** 9)))
+                    _w = _winners[0]
+                    selected = {"ip": _w["ip"], "method": _w["method"], "success": _w["success"],
+                                "total": _w["total"], "ts": int(time.time()), "source": "deep"}
+                    break
     except Exception:
         pass
     finally:
         _checked = int(time.time())
-        _LAST_AUTO_FRAG_TEST.update({"running": False, "results": results,
-                                     "selected": selected, "checked_at": _checked, "ts": _checked})
-        if selected:
-            _auto_frag_remember(carrier_key, selected["ip"], selected["method"],
-                                selected["success"], selected["total"], results, _checked)
-        else:
-            _auto_frag_remember(carrier_key, "", None, 0, 0, results, _checked)
+        _dur = int((time.time() - _t0) * 1000)
+        _hint = "" if selected else _frag_failure_hint(results)
+        if _cancelled:
+            _hint = "cancelled"
+        _fin = {"running": False, "results": results, "selected": selected,
+                "checked_at": _checked, "ts": _checked, "duration_ms": _dur,
+                "failure_hint": _hint, "kind": kind, "reason": str(reason or ""),
+                "progress": {"done": _done, "total": _total_units, "current": ""}}
+        store.update(_fin)
+        _LAST_AUTO_FRAG_TEST.update(_fin)
+        _LAST_AUTO_FRAG_TEST["running"] = False
+        store["running"] = False
+        _frag_round_remember(carrier_key, kind, selected, results, _checked, reason, _dur, _hint)
     return _auto_frag_state_for(carrier_key)
 
 
+def _auto_frag_run(carrier=None, reason="startup"):
+    """Legacy entry (v1.8.15 callers): now runs the QUICK round only."""
+    return _frag_round_run("quick", carrier=carrier, reason=reason)
+
+
+def _deep_frag_run(carrier=None, reason="manual_button"):
+    """Run the DEEP round synchronously (explicit user action only)."""
+    return _frag_round_run("deep", carrier=carrier, reason=reason)
+
+
+def _frag_round_cancel():
+    """Request cancellation of the running round (deep test cancel button)."""
+    try:
+        _LAST_AUTO_FRAG_TEST["cancel_requested"] = True
+        _LAST_QUICK_FRAG_TEST["cancel_requested"] = True
+        _LAST_DEEP_FRAG_TEST["cancel_requested"] = True
+        return {"ok": True, "cancel_requested": True}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def _auto_frag_maybe_run(carrier=None, reason="startup", force=False):
-    """Trigger one auto-test round if allowed. Returns True when a round ran
-    (or was already running). Skips when: switch off, Shield off, manual lab
-    enabled (user is hand-tuning), a round is running, or a fresh (<30 min)
-    result exists for this carrier unless forced."""
+    """Trigger a QUICK round if allowed. Skips when: switch off, Shield off,
+    manual lab enabled, a round is running, or (unless forced) a fresh
+    (<30 min) winner / deep result exists. A quick FAILURE alone never
+    blocks: quick_frag_last is not part of the freshness check, so Retry
+    and real-fail streaks re-run quick at once. Never auto-runs deep."""
     try:
         cfg = get_net_config()
         if not _auto_frag_enabled(cfg):
@@ -8701,16 +8965,42 @@ def _auto_frag_maybe_run(carrier=None, reason="startup", force=False):
         if _LAST_AUTO_FRAG_TEST.get("running"):
             return True
         carrier_key = str(carrier or _resolve_carrier_label(cfg))
-        if not force and _auto_frag_cache_fresh(carrier_key, cfg):
+        if not force:
+            # Fresh winner or fresh deep round suppresses a new quick round;
+            # a fresh quick failure does NOT (by design, v1.8.16).
+            bc = (cfg.get("best_combo") or {}).get(carrier_key) or {}
+            bts = int(bc.get("ts") or 0)
+            if bts and (time.time() - bts) < _AUTO_FRAG_TTL_S:
+                return False
+            dlast = (cfg.get("deep_frag_last") or {}).get(carrier_key) or {}
+            dts = int(dlast.get("checked_at") or 0)
+            if dts and (time.time() - dts) < _AUTO_FRAG_TTL_S:
+                return False
+            # Legacy v1.8.15 rounds: only a legacy WINNER counts as fresh.
+            last = (cfg.get("auto_frag_last") or {}).get(carrier_key) or {}
+            if last.get("selected"):
+                lts = int(last.get("checked_at") or 0)
+                if lts and (time.time() - lts) < _AUTO_FRAG_TTL_S:
+                    return False
+        _frag_round_run("quick", carrier_key, reason=reason)
+        return True
+    except Exception:
+        return False
+
+
+def _deep_frag_kick(reason="manual_button"):
+    """Fire-and-forget DEEP round (deep-test button). Returns True if started."""
+    try:
+        if _LAST_AUTO_FRAG_TEST.get("running"):
             return False
-        _auto_frag_run(carrier_key, reason=reason)
+        threading.Thread(target=_frag_round_run, kwargs={"kind": "deep", "reason": reason}, daemon=True).start()
         return True
     except Exception:
         return False
 
 
 def _auto_frag_kick(reason="startup"):
-    """Fire-and-forget background auto test (startup / carrier change)."""
+    """Fire-and-forget QUICK test (startup / carrier change / fail streak)."""
     try:
         threading.Thread(target=_auto_frag_maybe_run, kwargs={"reason": reason}, daemon=True).start()
     except Exception:
@@ -10359,6 +10649,8 @@ class AppHandler(BaseHTTPRequestHandler):
                     "best_combo": cfg.get("best_combo") or {},
                     "auto_frag_enabled": _auto_frag_enabled(cfg),
                     "auto_frag_test": _auto_frag_state_for(_resolve_carrier_label(cfg)),
+                    "quick_frag_test": _auto_frag_state_for(_resolve_carrier_label(cfg)).get("quick_test"),
+                    "deep_frag_test": _auto_frag_state_for(_resolve_carrier_label(cfg)).get("deep_test"),
                     "manual_frag": _manual_frag_from_config(cfg),
                     "carrier": _resolve_carrier_label(cfg),
                     "real_connect": dict(_LAST_REAL_CONNECT),
@@ -10382,6 +10674,20 @@ class AppHandler(BaseHTTPRequestHandler):
                 return self.send_json(probe_manual_frag(ip=str(_ip_in), carrier_info=_cinfo_in, rounds=_rounds_in))
             except Exception as exc:
                 return self.send_json({"ok": False, "error": f"manual_frag_probe failed: {exc}", "endpoint": "/api/manual_frag_probe"}, status=500)
+
+        if path == "/api/deep_frag_test":
+            # v1.8.16: explicit user-triggered DEEP round (button only).
+            # POST {action:"start"|"cancel"}; returns current state.
+            _body = payload if isinstance(payload, dict) else {}
+            _act = str(_body.get("action") or "start").strip().lower()
+            try:
+                if _act == "cancel":
+                    return self.send_json(_frag_round_cancel())
+                _started = _deep_frag_kick(reason="manual_button")
+                return self.send_json({"ok": True, "started": bool(_started),
+                                       "auto_frag_test": _auto_frag_state_for()})
+            except Exception as exc:
+                return self.send_json({"ok": False, "error": f"deep_frag_test failed: {exc}", "endpoint": "/api/deep_frag_test"}, status=500)
 
         if path == "/api/net_probe":
             # v1.8.9 fix: v1.8.8 frontend switched to POST (to carry
@@ -10593,6 +10899,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 "best_combo": ncfg.get("best_combo") or {},
                 "auto_frag_enabled": _auto_frag_enabled(ncfg),
                 "auto_frag_test": _auto_frag_state_for(_resolve_carrier_label(ncfg)),
+                "quick_frag_test": _auto_frag_state_for(_resolve_carrier_label(ncfg)).get("quick_test"),
+                "deep_frag_test": _auto_frag_state_for(_resolve_carrier_label(ncfg)).get("deep_test"),
                 "manual_frag": _manual_frag_from_config(ncfg),
                 "carrier": _resolve_carrier_label(ncfg),
                 "real_connect": dict(_LAST_REAL_CONNECT),
@@ -10613,6 +10921,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 "swr_enabled": bool(ncfg.get("swr_feed_cache", True)),
                 "auto_frag_enabled": _auto_frag_enabled(ncfg),
                 "auto_frag_test": _auto_frag_state_for(_resolve_carrier_label(ncfg)),
+                "quick_frag_test": _auto_frag_state_for(_resolve_carrier_label(ncfg)).get("quick_test"),
+                "deep_frag_test": _auto_frag_state_for(_resolve_carrier_label(ncfg)).get("deep_test"),
                 "config": ncfg,
             })
 
@@ -10641,6 +10951,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 "manual_enabled": bool(_manual_frag_from_config().get("enabled")),
                 "manual_probe": dict(_LAST_MANUAL_PROBE),
                 "auto_frag_test": _auto_frag_state_for(),
+                "quick_frag_test": _auto_frag_state_for().get("quick_test"),
+                "deep_frag_test": _auto_frag_state_for().get("deep_test"),
                 "direct_connect": (_last_net_probe() or probe_direct_connect()),
                 "real_connect": dict(_LAST_REAL_CONNECT),
                 "telecom_tcp9_first": _telecom_tcp9_first_combo(),

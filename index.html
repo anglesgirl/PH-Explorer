@@ -5157,7 +5157,7 @@
       <div class="feedback-modal-head">
         <div class="feedback-modal-title" id="appSettingsHeading">
           <span>Explorer Settings</span>
-          <span class="feedback-pill" id="settingsVerBadge">v1.8.15</span>
+          <span class="feedback-pill" id="settingsVerBadge">v1.8.16</span>
         </div>
         <button type="button" class="pbtn" id="closeAppSettingsBtn" title="Close">&times;</button>
       </div>
@@ -5319,10 +5319,15 @@
         <div class="pref-row-inline">
           <label style="display:flex; align-items:flex-start; gap:8px; font-size:12.8px; cursor:pointer; flex:1;">
             <input type="checkbox" id="prefAutoFragToggle" checked style="margin-top:2px; width:15px; height:15px; accent-color:var(--accent);" />
-            <span><strong>Auto-test fragmentation on startup</strong> — tests which split works on this network, then uses it automatically</span>
+            <span><strong>Quick-test fragmentation on startup</strong> — fast check which split connects, then uses it automatically</span>
           </label>
         </div>
         <div id="prefAutoFragStatus" style="font-size:11.5px; color:var(--text-muted); line-height:1.55; white-space:pre-wrap;"></div>
+        <div class="pref-row-inline" style="gap:6px; flex-wrap:wrap; align-items:center;">
+          <button type="button" class="ui-btn" id="prefDeepFragBtn" style="height:30px; font-size:11.8px;">Deep test</button>
+          <button type="button" class="ui-btn" id="prefDeepFragCancelBtn" style="height:30px; font-size:11.8px; display:none;">Cancel deep test</button>
+        </div>
+        <div id="prefDeepFragStatus" style="font-size:11.5px; color:var(--text-muted); line-height:1.55; white-space:pre-wrap;"></div>
         <div class="pref-row-inline">
           <label style="display:flex; align-items:center; gap:8px; font-size:12.8px; cursor:pointer;">
             <input type="checkbox" id="prefAutoMiniPlayerToggle" checked style="width:15px; height:15px; accent-color:var(--accent);" />
@@ -5443,7 +5448,7 @@
         <div class="pref-title">Updates &amp; Releases</div>
         <div class="pref-row-inline">
           <div style="font-size:12.5px; color:#d4d4df;" id="settingsUpdateStatusText">
-            Running <strong>v1.8.15</strong>
+            Running <strong>v1.8.16</strong>
           </div>
           <div style="display:flex; gap:6px; align-items:center;">
             <button type="button" class="ui-btn" id="manualCheckUpdateBtn" style="height:30px; font-size:12px;">Check for Updates</button>
@@ -6233,7 +6238,10 @@
             Pornhub took too long to respond. Check your internet connection (or VPN if blocked in your region) and tap Retry.
           </span>
         </div>
-        <button type="button" class="ui-btn ui-btn-primary" id="retryConnBtn">Retry</button>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; flex-shrink:0;">
+          <button type="button" class="ui-btn ui-btn-primary" id="retryConnBtn">Retry</button>
+          <button type="button" class="ui-btn" id="homeDeepFragBtn" style="display:none;">Deep test</button>
+        </div>
       </div>
 
       <!-- ======================= BROWSE & PERFORMER VIEW ======================= -->
@@ -7764,7 +7772,7 @@
     /* ======================================================================
        v1.7.1: PREFERENCES, SIDE DRAWER, SETTINGS, HISTORY, COLLECTIONS & UPDATES
        ====================================================================== */
-    let APP_VERSION = "1.8.15";
+    let APP_VERSION = "1.8.16";
     const GITHUB_RELEASES_URL = "https://github.com/Ultron20U/PH-Explorer/releases/latest";
     const WATCH_HISTORY_KEY = "phx_watch_history";
     const SEARCH_HISTORY_KEY = "phx_search_history";
@@ -7831,7 +7839,8 @@
           if (autoTg) autoTg.checked = h.auto_frag_enabled;
         }
         if (h.auto_frag_test && typeof h.auto_frag_test === "object") {
-          if (typeof lastAutoFragTest !== "undefined") lastAutoFragTest = h.auto_frag_test;
+          if (typeof pheStoreAutoFragState === "function") pheStoreAutoFragState(h);
+          else if (typeof lastAutoFragTest !== "undefined") lastAutoFragTest = h.auto_frag_test;
           if (typeof pheSyncAutoFragUI === "function") pheSyncAutoFragUI();
         }
         if (typeof h.custom_proxy === "string") {
@@ -7877,6 +7886,12 @@
         bodyEl.innerHTML =
           "Run <code>start_server.bat</code> (or <code>python server.py</code>) inside your <code>PH-Explorer</code> folder to enable live fetching and HD streaming.";
       }
+      try {
+        if (typeof lastAutoFragTest !== "undefined" && lastAutoFragTest && lastAutoFragTest.quick_failed && serverAlive) {
+          const hintTxt = (typeof pheFragHintText === "function") ? pheFragHintText(lastAutoFragTest.failure_hint) : "";
+          bodyEl.textContent = pheT("Quick test did not connect — network/IP may be blocked; run Deep test") + (hintTxt ? " (" + hintTxt + ")" : "");
+        }
+      } catch (_) {}
       elOfflineAlert.classList.add("visible");
     }
 
@@ -7942,13 +7957,32 @@
     PHE_ZH_DICT["Delay after segment 3 (ms):"] = "第 3 段后延迟（毫秒）：";
     PHE_ZH_DICT["Delay after segment 4 (ms):"] = "第 4 段后延迟（毫秒）：";
     PHE_ZH_DICT["Auto-test fragmentation on startup"] = "启动时自动测试分片";
+    PHE_ZH_DICT["Quick-test fragmentation on startup"] = "启动时快速测试分片";
     PHE_ZH_DICT["— tests which split works on this network, then uses it automatically"] = "— 自动测出当前网络能通的分片方式，然后自动使用";
+    PHE_ZH_DICT["— fast check which split connects, then uses it automatically"] = "— 快速测出当前网络能连通的分片方式，然后自动使用";
     PHE_ZH_DICT["Auto-selected:"] = "自动选择：";
-    PHE_ZH_DICT["Not tested yet — will auto-test on startup"] = "尚未测试——启动时会自动测试";
+    PHE_ZH_DICT["Quick-selected:"] = "快速选择：";
+    PHE_ZH_DICT["Deep-selected:"] = "深度检测选中：";
+    PHE_ZH_DICT["Not tested yet — will auto-test on startup"] = "尚未测试——启动时会自动快速测试";
+    PHE_ZH_DICT["Not tested yet — will quick-test on startup"] = "尚未测试——启动时会自动快速测试";
     PHE_ZH_DICT["Auto-test running..."] = "自动测试进行中…";
+    PHE_ZH_DICT["Quick test running..."] = "快速测试进行中…";
+    PHE_ZH_DICT["Deep test running..."] = "深度检测进行中…";
     PHE_ZH_DICT["No method passed — using default rotation"] = "未测通，走默认轮换";
     PHE_ZH_DICT["Auto-test fragmentation on startup enabled"] = "启动自动测试分片已开启";
     PHE_ZH_DICT["Auto-test fragmentation on startup disabled"] = "启动自动测试分片已关闭";
+    PHE_ZH_DICT["Quick-test fragmentation on startup enabled"] = "启动快速测试分片已开启";
+    PHE_ZH_DICT["Quick-test fragmentation on startup disabled"] = "启动快速测试分片已关闭";
+    PHE_ZH_DICT["Deep test"] = "深度检测";
+    PHE_ZH_DICT["Cancel deep test"] = "取消深度检测";
+    PHE_ZH_DICT["Quick test did not connect — network/IP may be blocked; run Deep test"] = "快速测试未连通，当前网络/IP 可能被拦截，需要深度检测";
+    PHE_ZH_DICT["TLS reset by DPI"] = "TLS 被重置（疑似 DPI 拦截）";
+    PHE_ZH_DICT["TCP refused"] = "TCP 被拒";
+    PHE_ZH_DICT["Timed out"] = "连接超时";
+    PHE_ZH_DICT["Deep test all failed — try another IP or a custom proxy in Settings"] = "深度检测全灭——可尝试更换 IP 或在设置里填自定义代理";
+    PHE_ZH_DICT["Deep test cancelled"] = "深度检测已取消";
+    PHE_ZH_DICT["Deep test started"] = "深度检测已开始";
+    PHE_ZH_DICT["Deep test finished"] = "深度检测完成";
     let PHE_LANG = pheResolveLang();
     function pheT(en) {
       if (PHE_LANG !== "zh" || en == null) return en;
@@ -8154,11 +8188,26 @@
       const stratTxt = m.strategy === "first1_sni_even" ? pheT("1-byte first segment, then SNI") : (m.strategy === "whole_even" ? pheT("Split whole ClientHello evenly") : pheT("Split evenly inside SNI"));
       return (m.enabled ? pheT("Manual ON") : pheT("Manual OFF")) + " · " + modeTxt + " · " + m.segments + " " + pheT("segments") + " · " + stratTxt + " · " + pheT("delays") + " " + m.delays_ms.join("/") + "ms";
     }
-    /* ===== Startup auto frag test (v1.8.15) ===== */
+    /* ===== Two-tier frag test (v1.8.16): QUICK on startup, DEEP on demand ===== */
     let lastAutoFragTest = null;
+    let lastQuickFragTest = null;
+    let lastDeepFragTest = null;
+    let pheDeepPollTimer = null;
+    function pheFragHintText(hint) {
+      if (hint === "tls_reset") return pheT("TLS reset by DPI");
+      if (hint === "tcp_refused") return pheT("TCP refused");
+      if (hint === "timeout") return pheT("Timed out");
+      if (hint === "cancelled") return pheT("Deep test cancelled");
+      return "";
+    }
     function pheAutoFragStatusText(st) {
-      if (!st || typeof st !== "object") return pheT("Not tested yet — will auto-test on startup");
-      if (st.running) return pheT("Auto-test running...");
+      if (!st || typeof st !== "object") return pheT("Not tested yet — will quick-test on startup");
+      const kind = String(st.kind || st.source || (st.selected && st.selected.source) || "");
+      if (st.running) {
+        const pr = st.progress || {};
+        const cur = pr.current ? " · " + pr.current : "";
+        return (kind === "deep" ? pheT("Deep test running...") : pheT("Quick test running...")) + cur;
+      }
       const sel = st.selected;
       if (sel && sel.ip && sel.method !== null && sel.method !== undefined) {
         let when = "";
@@ -8169,16 +8218,107 @@
           when = " · " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
         }
         const sc = (typeof sel.success === "number" && typeof sel.total === "number") ? " · " + sel.success + "/" + sel.total : "";
-        return pheT("Auto-selected:") + " " + pheMethodLabel(sel.method) + " @ " + sel.ip + sc + when;
+        const lbl = kind === "deep" ? pheT("Deep-selected:") : (kind === "quick" ? pheT("Quick-selected:") : pheT("Auto-selected:"));
+        return lbl + " " + pheMethodLabel(sel.method) + " @ " + sel.ip + sc + when;
+      }
+      if (st.quick_failed || (kind === "quick" && st.checked_at)) {
+        const hintTxt = pheFragHintText(st.failure_hint);
+        return pheT("Quick test did not connect — network/IP may be blocked; run Deep test") + (hintTxt ? " (" + hintTxt + ")" : "");
       }
       if (st.checked_at) return pheT("No method passed — using default rotation");
-      return pheT("Not tested yet — will auto-test on startup");
+      return pheT("Not tested yet — will quick-test on startup");
+    }
+    function pheDeepFragStatusText(st) {
+      if (!st || typeof st !== "object") return "";
+      if (st.running) {
+        const pr = st.progress || {};
+        const cur = pr.current || "";
+        const done = typeof pr.done === "number" ? pr.done : 0;
+        const total = typeof pr.total === "number" ? pr.total : 0;
+        return pheT("Deep test running...") + (cur ? " · " + cur : "") + (total ? " · " + done + "/" + total : "");
+      }
+      const sel = st.selected;
+      if (sel && sel.ip && sel.method !== null && sel.method !== undefined) {
+        const sc = (typeof sel.success === "number" && typeof sel.total === "number") ? " · " + sel.success + "/" + sel.total : "";
+        return pheT("Deep-selected:") + " " + pheMethodLabel(sel.method) + " @ " + sel.ip + sc;
+      }
+      if (st.failure_hint === "cancelled") return pheT("Deep test cancelled");
+      if (st.checked_at) return pheT("Deep test all failed — try another IP or a custom proxy in Settings");
+      return "";
     }
     function pheSyncAutoFragUI() {
       const tg = document.getElementById("prefAutoFragToggle");
       if (tg) tg.checked = Boolean(userPrefs.autoFragEnabled);
       const stEl = document.getElementById("prefAutoFragStatus");
       if (stEl) stEl.textContent = pheAutoFragStatusText(lastAutoFragTest);
+      const dEl = document.getElementById("prefDeepFragStatus");
+      if (dEl) dEl.textContent = pheDeepFragStatusText(lastDeepFragTest || (lastAutoFragTest && lastAutoFragTest.kind === "deep" ? lastAutoFragTest : null));
+      const running = Boolean(lastAutoFragTest && lastAutoFragTest.running);
+      const deepRunning = Boolean(lastAutoFragTest && lastAutoFragTest.running && String(lastAutoFragTest.kind || "") === "deep");
+      const startBtn = document.getElementById("prefDeepFragBtn");
+      if (startBtn) startBtn.disabled = running;
+      const cancelBtn = document.getElementById("prefDeepFragCancelBtn");
+      if (cancelBtn) cancelBtn.style.display = deepRunning ? "" : "none";
+      const homeBtn = document.getElementById("homeDeepFragBtn");
+      if (homeBtn) {
+        const qf = Boolean(lastAutoFragTest && lastAutoFragTest.quick_failed);
+        homeBtn.style.display = qf ? "" : "none";
+        homeBtn.disabled = running;
+      }
+    }
+    function pheStoreAutoFragState(data) {
+      if (!data || typeof data !== "object") return;
+      if (data.auto_frag_test && typeof data.auto_frag_test === "object") {
+        lastAutoFragTest = data.auto_frag_test;
+        if (data.auto_frag_test.quick_test) lastQuickFragTest = data.auto_frag_test.quick_test;
+        if (data.auto_frag_test.deep_test) lastDeepFragTest = data.auto_frag_test.deep_test;
+      }
+      if (data.quick_frag_test && typeof data.quick_frag_test === "object") lastQuickFragTest = data.quick_frag_test;
+      if (data.deep_frag_test && typeof data.deep_frag_test === "object") lastDeepFragTest = data.deep_frag_test;
+      if (typeof pheSyncAutoFragUI === "function") pheSyncAutoFragUI();
+    }
+    async function phePollDeepFrag() {
+      try {
+        const resp = await fetch(apiUrl("/api/health"));
+        if (!resp.ok) return;
+        const h = await resp.json().catch(() => ({}));
+        pheStoreAutoFragState(h);
+        const st = h.auto_frag_test || {};
+        if (!st.running) {
+          if (pheDeepPollTimer) { clearInterval(pheDeepPollTimer); pheDeepPollTimer = null; }
+          if (st.checked_at) {
+            showAppToast(st.selected ? pheT("Deep test finished") : pheT("Deep test all failed — try another IP or a custom proxy in Settings"));
+            const rb = document.getElementById("retryConnBtn");
+            if (rb && elOfflineAlert && elOfflineAlert.classList.contains("visible")) rb.click();
+          }
+        }
+      } catch (_) { /* keep polling quietly */ }
+    }
+    async function pheStartDeepFragTest() {
+      try {
+        const resp = await fetch(apiUrl("/api/deep_frag_test"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "start" }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.error) { showAppToast((data && data.error) || pheT("Could not update network config")); return; }
+        if (data.auto_frag_test) pheStoreAutoFragState(data);
+        showAppToast(pheT("Deep test started"));
+        if (pheDeepPollTimer) clearInterval(pheDeepPollTimer);
+        pheDeepPollTimer = setInterval(phePollDeepFrag, 1500);
+        phePollDeepFrag();
+      } catch (_) { showAppToast(pheT("Network config request failed")); }
+    }
+    async function pheCancelDeepFragTest() {
+      try {
+        await fetch(apiUrl("/api/deep_frag_test"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "cancel" }),
+        });
+      } catch (_) { /* state refresh below covers it */ }
+      phePollDeepFrag();
     }
     async function pheSaveManualFrag(fromUI, toastMsg) {
       const mp = fromUI ? pheManualFragFromUI() : pheNormalizeManualFrag(userPrefs.manualFrag);
@@ -8990,7 +9130,9 @@
           manual_frag: (typeof pheNormalizeManualFrag === "function") ? pheNormalizeManualFrag(userPrefs.manualFrag) : userPrefs.manualFrag,
           manual_enabled: Boolean(userPrefs.manualFrag && userPrefs.manualFrag.enabled),
           manual_probe: (typeof lastManualProbeResult !== "undefined" && lastManualProbeResult) ? lastManualProbeResult : "not run yet (tap Probe current parameters)",
-          auto_frag_test: (typeof lastAutoFragTest !== "undefined" && lastAutoFragTest) ? lastAutoFragTest : "not run yet (auto-test on startup)",
+          auto_frag_test: (typeof lastAutoFragTest !== "undefined" && lastAutoFragTest) ? lastAutoFragTest : "not run yet (quick-test on startup)",
+          quick_frag_test: (typeof lastQuickFragTest !== "undefined" && lastQuickFragTest) ? lastQuickFragTest : "not run yet",
+          deep_frag_test: (typeof lastDeepFragTest !== "undefined" && lastDeepFragTest) ? lastDeepFragTest : "not run yet",
           real_connect: (typeof lastRealConnect !== "undefined" && lastRealConnect) ? lastRealConnect : null,
           telecom_tcp9_first: (typeof lastTelecomTcp9First !== "undefined" && lastTelecomTcp9First) ? lastTelecomTcp9First : null,
         },
@@ -13461,7 +13603,8 @@
         if (data.real_connect && typeof data.real_connect === "object") lastRealConnect = data.real_connect;
         if (data.telecom_tcp9_first) lastTelecomTcp9First = data.telecom_tcp9_first;
         if (typeof data.auto_frag_enabled === "boolean") userPrefs.autoFragEnabled = data.auto_frag_enabled;
-        if (data.auto_frag_test && typeof data.auto_frag_test === "object") lastAutoFragTest = data.auto_frag_test;
+        if (typeof pheStoreAutoFragState === "function") pheStoreAutoFragState(data);
+        else if (data.auto_frag_test && typeof data.auto_frag_test === "object") lastAutoFragTest = data.auto_frag_test;
         const netSelSync = document.getElementById("prefNetworkLabelSelect");
         if (netSelSync && typeof data.network_label === "string") netSelSync.value = data.network_label || "";
         if (typeof data.doh_url === "string" && data.doh_url) userPrefs.customDohUrl = data.doh_url;
@@ -13524,11 +13667,17 @@
         userPrefs.autoFragEnabled = want;
         await applyNetConfigUpdate(
           { auto_frag_enabled: want },
-          want ? pheT("Auto-test fragmentation on startup enabled") : pheT("Auto-test fragmentation on startup disabled")
+          want ? pheT("Quick-test fragmentation on startup enabled") : pheT("Quick-test fragmentation on startup disabled")
         );
       });
     }
 
+    const prefDeepFragBtnEl = document.getElementById("prefDeepFragBtn");
+    if (prefDeepFragBtnEl) prefDeepFragBtnEl.addEventListener("click", () => { if (typeof pheStartDeepFragTest === "function") pheStartDeepFragTest(); });
+    const prefDeepFragCancelBtnEl = document.getElementById("prefDeepFragCancelBtn");
+    if (prefDeepFragCancelBtnEl) prefDeepFragCancelBtnEl.addEventListener("click", () => { if (typeof pheCancelDeepFragTest === "function") pheCancelDeepFragTest(); });
+    const homeDeepFragBtnEl = document.getElementById("homeDeepFragBtn");
+    if (homeDeepFragBtnEl) homeDeepFragBtnEl.addEventListener("click", () => { if (typeof pheStartDeepFragTest === "function") pheStartDeepFragTest(); });
     document.getElementById("prefSaveProxyBtn").addEventListener("click", async () => {
       const val = (document.getElementById("prefCustomProxyInput").value || "").trim();
       await applyNetConfigUpdate(

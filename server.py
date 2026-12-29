@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.12"
+APP_VERSION = "1.8.13"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -399,6 +399,56 @@ def _effective_doh_url(cfg=None):
     return u or DEFAULT_CUSTOM_DOH_URL
 
 
+# --- Manual fragmentation lab (v1.8.13 test) ---------------------------------
+# User-tunable ClientHello splitting, persisted in net_config.json under
+# "manual_frag". When enabled, the real browsing path tries the manual
+# parameters FIRST (before best_combo / telecom tcp#9 / rotation); when
+# disabled the path is exactly the v1.8.12 behaviour. The same generic send
+# routine (_BioDpiTlsSocket._send_parts_with_delays) serves the built-in
+# profiles and the manual parameters, so the two never drift apart.
+_MANUAL_FRAG_DEFAULT_DELAYS = {2: [300], 3: [100, 300], 4: [50, 150, 300], 5: [50, 100, 200, 300]}
+_MANUAL_FRAG_MODES = ("tcp", "record")
+_MANUAL_FRAG_STRATEGIES = ("sni_even", "first1_sni_even", "whole_even")
+
+
+def _normalize_manual_frag(raw):
+    """Sanitize a manual_frag dict. Invalid fields fall back to defaults;
+    delays are clamped to segments-1 integer ms values in [0, 2000]."""
+    out = {"enabled": False, "mode": "tcp", "segments": 2, "strategy": "sni_even", "delays_ms": [300]}
+    if not isinstance(raw, dict):
+        return out
+    out["enabled"] = bool(raw.get("enabled"))
+    mode = str(raw.get("mode") or "tcp").strip().lower()
+    out["mode"] = mode if mode in _MANUAL_FRAG_MODES else "tcp"
+    try:
+        segs = int(raw.get("segments") or 2)
+    except Exception:
+        segs = 2
+    out["segments"] = min(5, max(2, segs))
+    strat = str(raw.get("strategy") or "sni_even").strip().lower()
+    out["strategy"] = strat if strat in _MANUAL_FRAG_STRATEGIES else "sni_even"
+    want = out["segments"] - 1
+    delays = []
+    raw_delays = raw.get("delays_ms")
+    if isinstance(raw_delays, (list, tuple)):
+        for v in raw_delays:
+            try:
+                delays.append(min(2000, max(0, int(v))))
+            except Exception:
+                delays.append(0)
+    defaults = _MANUAL_FRAG_DEFAULT_DELAYS.get(out["segments"], [300] * want)
+    while len(delays) < want:
+        delays.append(defaults[len(delays)] if len(delays) < len(defaults) else defaults[-1])
+    out["delays_ms"] = delays[:want]
+    return out
+
+
+def _manual_frag_from_config(cfg=None):
+    if cfg is None:
+        cfg = get_net_config()
+    return _normalize_manual_frag(cfg.get("manual_frag") if isinstance(cfg, dict) else None)
+
+
 def get_net_config():
     global _NET_CFG_MEM
     with _NET_CFG_LOCK:
@@ -415,6 +465,7 @@ def get_net_config():
             "swr_feed_cache": True,
             "network_label": "",
             "best_combo": {},
+            "manual_frag": _normalize_manual_frag(None),
         }
         if os.path.isfile(p):
             try:
@@ -437,6 +488,7 @@ def get_net_config():
                     cfg["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "broadcast", "other", "unknown") else ""
                     _bc = d.get("best_combo")
                     cfg["best_combo"] = _bc if isinstance(_bc, dict) else {}
+                    cfg["manual_frag"] = _normalize_manual_frag(d.get("manual_frag"))
             except Exception:
                 pass
         _NET_CFG_MEM = cfg
@@ -476,6 +528,13 @@ def set_net_config(updates):
         cur["network_label"] = _nl if _nl in ("telecom", "mobile", "unicom", "broadcast", "other", "unknown") else ""
     if "best_combo" in updates and isinstance(updates.get("best_combo"), dict):
         cur["best_combo"] = updates["best_combo"]
+    if "manual_frag" in updates:
+        # Merge with the saved manual params so partial updates (e.g. only
+        # toggling enabled) keep the other fields; then sanitize.
+        _mf = dict(cur.get("manual_frag") or {})
+        if isinstance(updates.get("manual_frag"), dict):
+            _mf.update(updates["manual_frag"])
+        cur["manual_frag"] = _normalize_manual_frag(_mf)
     if "swr_feed_cache" in updates:
         cur["swr_feed_cache"] = bool(updates["swr_feed_cache"])
     if "swr_enabled" in updates:
@@ -820,9 +879,16 @@ class _BioSocketRawIO(io.RawIOBase):
 
 class _BioDpiTlsSocket:
     """Pure-stdlib MemoryBIO TLS wrapper that splits TLS ClientHello SNI across fragmented records & TCP packets to defeat ISP DPI without a VPN."""
-    def __init__(self, raw_sock, context, server_hostname, frag_profile=None):
+    def __init__(self, raw_sock, context, server_hostname, frag_profile=None, manual_params=None, use_manual=None):
         self._raw = raw_sock
         self._forced_profile = frag_profile
+        # Manual-lab parameters (already normalized). use_manual tri-state:
+        # None = auto (use manual params only when the saved config enables
+        # them and no profile was forced), True = always manual, False =
+        # never manual (pure profile rotation; used by the real path's
+        # fallback attempts so manual failure does not loop).
+        self._manual_params = _normalize_manual_frag(manual_params) if isinstance(manual_params, dict) else None
+        self._use_manual = use_manual
         self.profile_used = None
         self._in_bio = ssl.MemoryBIO()
         self._out_bio = ssl.MemoryBIO()
@@ -831,11 +897,114 @@ class _BioDpiTlsSocket:
         self._sent_client_hello = False
         self._do_handshake(server_hostname)
 
+    def _send_parts_with_delays(self, payloads, delays_s, tail=b""):
+        """Generic send path shared by built-in profiles and manual params.
+        payloads: list of bytes chunks sent in order; delays_s[i] is slept
+        after payloads[i] (missing entries mean no delay). tail is sent last
+        with no delay. Returns True when at least two payloads were sent."""
+        parts = [q for q in (payloads or []) if q]
+        if len(parts) < 2:
+            return False
+        for i, part in enumerate(parts):
+            self._raw.sendall(part)
+            if i < len(delays_s) and delays_s[i]:
+                time.sleep(float(delays_s[i]))
+        if tail:
+            self._raw.sendall(tail)
+        return True
+
+    def _manual_cuts(self, payload, sni_pos, sni_len, segments, strategy):
+        """Cut offsets inside payload (mode tcp: whole record incl. header is
+        handled by the caller via offsets+5). Strategies:
+        sni_even       - evenly spaced cuts inside the SNI value only
+        first1_sni_even- first cut after byte 1, remaining cuts inside SNI
+        whole_even     - evenly spaced cuts across the whole payload"""
+        n = len(payload)
+        cuts = segments - 1
+        if cuts <= 0 or n < 2:
+            return []
+        if strategy == "whole_even":
+            out = [int(round(n * k / segments)) for k in range(1, segments)]
+        elif strategy == "first1_sni_even" and sni_pos > 1:
+            lo = sni_pos
+            hi = sni_pos + max(1, sni_len)
+            out = [1] + [int(round(lo + (hi - lo) * k / max(1, cuts))) for k in range(1, cuts)]
+        elif sni_pos > 2 and sni_len >= 2:
+            lo = sni_pos
+            hi = sni_pos + sni_len
+            out = [int(round(lo + (hi - lo) * k / segments)) for k in range(1, segments)]
+        else:
+            out = [int(round(n * k / segments)) for k in range(1, segments)]
+        cleaned = []
+        for c in out:
+            c = min(max(1, c), n - 1)
+            if c not in cleaned:
+                cleaned.append(c)
+        return sorted(cleaned)
+
+    def _send_manual_client_hello(self, data, rec_len, payload, tail, sni_pos, sni_b, mp):
+        """Manual-lab send: mode 'tcp' splits the whole TLS record as TCP
+        segments (server reassembles one record); mode 'record' re-wraps
+        each payload chunk as its own TLS record. Delays come from mp."""
+        delays_s = [ms / 1000.0 for ms in mp.get("delays_ms") or []]
+        cuts = self._manual_cuts(payload, sni_pos, len(sni_b), int(mp.get("segments") or 2), str(mp.get("strategy") or "sni_even"))
+        if not cuts:
+            return False
+        bounds = [0] + cuts + [len(payload)]
+        if str(mp.get("mode") or "tcp") == "record":
+            rec_ver = data[1:3]
+            chunks = [payload[bounds[i]:bounds[i + 1]] for i in range(len(bounds) - 1)]
+            recs = [b"\x16" + rec_ver + struct.pack("!H", len(q)) + q for q in chunks if q]
+            return self._send_parts_with_delays(recs, delays_s, tail)
+        whole = data[:5 + rec_len]
+        wc = [min(max(2, c + 5), len(whole) - 1) for c in cuts]
+        wb = [0] + sorted(set(wc)) + [len(whole)]
+        chunks = [whole[wb[i]:wb[i + 1]] for i in range(len(wb) - 1)]
+        return self._send_parts_with_delays(chunks, delays_s, tail)
+
     def _send_fragmented_client_hello(self, data, server_hostname):
         # Rotate through fragmentation profiles per attempt. Some DPI stacks
         # reassemble the original 2ms SNI split; profiles with a 1-byte first
         # record and longer inter-segment gaps defeat reassembly while the
         # real SNI stays intact (server still sees the correct hostname).
+        # Manual lab (v1.8.13): an explicit manual_params+use_manual=True, or
+        # (auto mode) the saved manual_frag with enabled=true and no forced
+        # profile, takes over the send. profile_used becomes "manual".
+        _mp = self._manual_params
+        _want_manual = False
+        if self._use_manual is True:
+            _want_manual = True
+        elif self._use_manual is None and self._forced_profile is None:
+            if _mp is None:
+                try:
+                    _cfg_mp = _manual_frag_from_config()
+                    if _cfg_mp.get("enabled"):
+                        _mp = _cfg_mp
+                        _want_manual = True
+                except Exception:
+                    _mp = None
+            elif _mp.get("enabled"):
+                _want_manual = True
+        if _want_manual and _mp is not None and len(data) > 9 and data[0] == 0x16 and data[1] == 0x03:
+            _rl = (data[3] << 8) | data[4]
+            if 6 < _rl and (5 + _rl) <= len(data):
+                _payload = data[5:5 + _rl]
+                _tail = data[5 + _rl:]
+                _sb = (server_hostname or "").encode("ascii", "ignore")
+                _sp = _payload.find(_sb) if len(_sb) >= 4 else -1
+                try:
+                    if self._send_manual_client_hello(data, _rl, _payload, _tail, _sp, _sb, _mp):
+                        self.profile_used = "manual"
+                        return
+                except Exception:
+                    pass
+                # Manual split impossible (degenerate cuts): fall through to
+                # the classic first-byte split below via profile handling.
+                self.profile_used = "manual"
+                self._raw.sendall(data[:1])
+                time.sleep(0.03)
+                self._raw.sendall(data[1:])
+                return
         if self._forced_profile is not None:
             profile = int(self._forced_profile)
         else:
@@ -904,6 +1073,9 @@ class _BioDpiTlsSocket:
                     # Real SNI unchanged. tcp#8 = first segment 1 byte, then
                     # 200ms, rest; tcp#9 = first segment up to the middle of
                     # SNI (in the full record), then 300ms, rest.
+                    # v1.8.13: routed through the same generic send path as
+                    # manual params (cuts/gaps unchanged: #8 = 1 byte + 200ms,
+                    # #9 = up to mid-SNI + 300ms).
                     whole = data[: 5 + rec_len]
                     rest = data[5 + rec_len :]
                     if profile == 8:
@@ -913,26 +1085,16 @@ class _BioDpiTlsSocket:
                         cut = (5 + sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(6, (5 + rec_len) // 2), 64)
                         cut = min(max(2, cut), len(whole) - 1)
                         gap = 0.30
-                    self._raw.sendall(whole[:cut])
-                    time.sleep(gap)
-                    self._raw.sendall(whole[cut:])
-                    if rest:
-                        self._raw.sendall(rest)
+                    self._send_parts_with_delays([whole[:cut], whole[cut:]], [gap], rest)
                     return
                 else:
                     # Original gentle split (fast path, works on mild DPI)
                     mid = (sni_pos + max(1, len(sni_b) // 2)) if sni_pos > 2 else min(max(3, rec_len // 2), 24)
                     parts = [payload[:2], payload[2:mid], payload[mid:]]
                     gaps = [0.002, 0.002]
-                parts = [q for q in parts if q]
-                recs = [b"\x16" + rec_ver + struct.pack("!H", len(q)) + q for q in parts]
-                if len(recs) >= 2:
-                    for i, rec in enumerate(recs):
-                        self._raw.sendall(rec)
-                        if i < len(gaps):
-                            time.sleep(gaps[i])
-                    if tail:
-                        self._raw.sendall(tail)
+                # v1.8.13: same generic send path as manual record mode.
+                recs = [b"\x16" + rec_ver + struct.pack("!H", len(q)) + q for q in parts if q]
+                if self._send_parts_with_delays(recs, gaps, tail):
                     return
         self._raw.sendall(data[:1])
         time.sleep(0.03)
@@ -1080,11 +1242,45 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
         candidates = self._candidate_ips or [self._resolved_ip or self.host]
         last_exc = None
         # Priority order for the first fragmented attempt (Shield on):
+        #  0. manual lab params (v1.8.13, only when manual_frag.enabled)
         #  1. saved best_combo (frag#0-5 with >=2 measured successes)
         #  2. telecom-only default (.40, tcp#9) from the v1.8.10 matrix
         #  3. normal candidate order with the global frag rotation
         # tcp#9 reuses the exact _BioDpiTlsSocket profile-9 send path the
         # probe validated; other carriers never get it (broadcast was 0/5).
+        if self._dpi_bypass:
+            try:
+                _mp = _manual_frag_from_config()
+            except Exception:
+                _mp = None
+            if _mp and _mp.get("enabled"):
+                _m_order = list(candidates)
+                if _TELECOM_TCP9_IP in _m_order:
+                    _m_order.remove(_TELECOM_TCP9_IP)
+                    _m_order.insert(0, _TELECOM_TCP9_IP)
+                for _mip in _m_order[:2]:
+                    _mraw = None
+                    try:
+                        _mraw = socket.create_connection((_mip, self.port), self.timeout)
+                        try:
+                            _mraw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except Exception:
+                            pass
+                        self.sock = _BioDpiTlsSocket(_mraw, _SSL_CTX_DPI, self.host, manual_params=_mp, use_manual=True)
+                        self._resolved_ip = _mip
+                        self._connect_ip = _mip
+                        self._connect_method = getattr(self.sock, "profile_used", None)
+                        _note_real_connect(_mip, self._connect_method)
+                        return
+                    except Exception as _mex:
+                        last_exc = _mex
+                        try:
+                            if _mraw is not None:
+                                _mraw.close()
+                        except Exception:
+                            pass
+                        self.sock = None
+                        continue
         _pref = None
         if self._dpi_bypass:
             _pref = _preferred_combo_for_carrier()
@@ -1121,7 +1317,9 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                         raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     except Exception:
                         pass
-                    self.sock = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, self.host)
+                    # use_manual=False: pure rotation fallback, so a failed
+                    # manual attempt above is not retried inside the loop.
+                    self.sock = _BioDpiTlsSocket(raw_sock, _SSL_CTX_DPI, self.host, use_manual=False)
                     self._resolved_ip = ip
                     self._connect_ip = ip
                     self._connect_method = getattr(self.sock, "profile_used", None)
@@ -7885,13 +8083,15 @@ _PROBE_NEW_METHODS = [6, 7, 8, 9]  # v1.8.10 long-gap record splits + TCP-segmen
 _PROBE_ROUNDS = 3
 _PROBE_NEW_ROUNDS = 5
 _PROBE_GAP_S = 0.9
-_PROBE_BUDGET_S = 150.0
+_PROBE_BUDGET_S = 180.0  # v1.8.13: +manual x5 rounds on .40 (frontend waits 230s)
 _PROBE_SECONDARY_IPS = []  # v1.8.10: dropped (already measured, user: ignore)
 _PROBE_SECONDARY_METHODS = []
 _PROBE_SECONDARY_ROUNDS = 0
 _PROBE_LIVENESS_IPS = []  # v1.8.10: dropped (already measured, user: ignore)
 _PROBE_STATS_MAX_LINES = 4000
 _PROBE_STATS_LOCK = threading.Lock()
+# v1.8.13 manual lab: most recent one-shot manual probe (for diagnostics).
+_LAST_MANUAL_PROBE = {"ts": 0, "params": None, "ip": "", "carrier": "", "attempts": []}
 
 
 def _probe_cert_info(tls_sock, host):
@@ -8144,6 +8344,125 @@ def _probe_err_text(exc):
     msg = str(exc).strip()
     txt = f"{name}: {msg}" if msg else name
     return txt[:220]
+
+
+def _probe_error_kind(err_text):
+    """Coarse error class for diagnostics: reset/timeout/refused/other."""
+    t = str(err_text or "").lower()
+    if "reset" in t or "eof" in t or "broken pipe" in t or "ssl_error_syscall" in t or "ssl_error" in t:
+        return "reset"
+    if "timed out" in t or "timeout" in t:
+        return "timeout"
+    if "refused" in t or "connection refused" in t:
+        return "refused"
+    return "other" if t else ""
+
+
+def _probe_one_attempt(ip, method, manual_params=None, host="www.pornhub.com", tcp_timeout=3.0, tls_timeout=3.5):
+    """One fresh-connection probe attempt. Returns dict with ok / failed_stage
+    (tcp/tls/http) / error_kind / ms / cert fields. method may be an int
+    profile or the string 'manual' (uses manual_params)."""
+    _t0 = time.time()
+    _stage = "tcp"; _err = ""; _ok = False
+    _cert_ok = False; _cert = ""; _http_status = ""
+    _raw = None; _tls = None
+    try:
+        _raw = socket.create_connection((ip, 443), timeout=tcp_timeout)
+        try:
+            _raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        _stage = "tls"
+        _raw.settimeout(tls_timeout)
+        if method == "manual":
+            _tls = _BioDpiTlsSocket(_raw, _SSL_CTX_DPI, host, manual_params=manual_params, use_manual=True)
+        else:
+            _tls = _BioDpiTlsSocket(_raw, _SSL_CTX_DPI, host, frag_profile=method)
+        _cert_ok, _cert = _probe_cert_info(_tls, host)
+        _stage = "http"
+        _tls.settimeout(3.0)
+        _tls.sendall(b"GET /robots.txt HTTP/1.1\r\nHost: www.pornhub.com\r\nConnection: close\r\nUser-Agent: " + USER_AGENT.encode() + b"\r\n\r\n")
+        _data = _tls.recv(512)
+        if _data:
+            try:
+                _http_status = _data[:200].decode("utf-8", "ignore").splitlines()[0][:80] if _data else ""
+            except Exception:
+                _http_status = ""
+            if _cert_ok:
+                _ok = True; _stage = "http"
+            else:
+                _stage = "tls"; _err = "cert mismatch: " + (_cert or "no SAN/CN for pornhub.com")
+        else:
+            _err = "empty response"
+    except Exception as _exc:
+        _err = _probe_err_text(_exc)
+    finally:
+        for _sck in (_tls, _raw):
+            if _sck is not None:
+                try:
+                    _sck.close()
+                except Exception:
+                    pass
+    return {"ok": bool(_ok), "failed_stage": "" if _ok else _stage,
+            "error": _err[:220], "error_kind": _probe_error_kind(_err),
+            "ms": int((time.time() - _t0) * 1000),
+            "cert_ok": bool(_cert_ok), "cert": _cert, "http_status": _http_status}
+
+
+def probe_manual_frag(ip="", carrier_info=None, rounds=5):
+    """Manual-lab one-shot probe (v1.8.13): run the CURRENT saved manual
+    params against one IP (default .40) on fresh connections `rounds` times.
+    Records stage/error_kind/ms per attempt, appends method='manual' rows to
+    net_probe_stats.jsonl (with a manual_params snapshot) and remembers the
+    run for /api/diagnostics. Never raises."""
+    global _LAST_MANUAL_PROBE
+    try:
+        _rounds = min(10, max(1, int(rounds or 5)))
+    except Exception:
+        _rounds = 5
+    cfg = get_net_config()
+    mp = _manual_frag_from_config(cfg)
+    carrier = _resolve_carrier_label(cfg)
+    _cinfo = _sanitize_carrier_info(carrier_info)
+    _ip = str(ip or "").strip()
+    if not re.match(r"^\d+\.\d+\.\d+\.\d+$", _ip):
+        _ip = "66.254.114.40"
+    _run_id = f"manual-{int(time.time())}-{carrier}"
+    attempts = []
+    for _r in range(1, _rounds + 1):
+        if _r > 1:
+            time.sleep(0.9)
+        _res = _probe_one_attempt(_ip, "manual", manual_params=mp)
+        _rec = {"ts": int(time.time()), "run_id": _run_id, "round": _r,
+                "carrier": carrier, "ip": _ip, "method": "manual",
+                "manual_params": dict(mp), "group": "manual_probe",
+                "cert_ok": _res["cert_ok"], "cert": _res["cert"],
+                "http_status": _res["http_status"], "ok": _res["ok"],
+                "failed_stage": _res["failed_stage"], "error_kind": _res["error_kind"],
+                "ms": _res["ms"], "error": _res["error"],
+                "carrier_detected": _cinfo.get("carrier", ""),
+                "network_operator": _cinfo.get("network_operator", ""),
+                "network_operator_name": _cinfo.get("network_operator_name", ""),
+                "sim_operator": _cinfo.get("sim_operator", ""),
+                "sim_operator_name": _cinfo.get("sim_operator_name", ""),
+                "data_subscription_id": _cinfo.get("data_subscription_id", -1)}
+        attempts.append(_rec)
+    try:
+        _append_probe_attempts(attempts)
+    except Exception:
+        pass
+    _LAST_MANUAL_PROBE = {"ts": int(time.time()), "params": dict(mp), "ip": _ip,
+                          "carrier": carrier, "attempts": attempts,
+                          "carrier_info": _cinfo}
+    _ok_n = sum(1 for a in attempts if a.get("ok"))
+    return {"ok": _ok_n > 0, "version": APP_VERSION, "ip": _ip, "carrier": carrier,
+            "carrier_info": _cinfo, "manual_params": dict(mp),
+            "manual_enabled": bool(mp.get("enabled")),
+            "rounds": _rounds, "success": _ok_n,
+            "success_rate": round(_ok_n / _rounds, 4) if _rounds else 0,
+            "attempts": attempts,
+            "probe_stats_summary": _aggregate_probe_stats(carrier=carrier),
+            "checked_at": int(time.time())}
 
 
 def _resolve_custom_timed(host, doh_url, budget_s):
@@ -8841,6 +9160,18 @@ def probe_direct_connect(force=False, carrier_info=None):
             for _mip in _matrix_ips:
                 for _meth in _PROBE_NEW_METHODS:
                     _plan.append((_mip, _meth, _r, "primary"))
+        # v1.8.13 manual lab: current manual params as method "manual" on .40
+        # only, 5 rounds when TCP is reachable (same field as tcp#9, so the
+        # two are directly comparable in one run). Snapshot travels with
+        # every record so a shared diagnostics file shows which parameter
+        # set produced which result.
+        try:
+            _manual_mp = _manual_frag_from_config(cfg)
+        except Exception:
+            _manual_mp = _normalize_manual_frag(None)
+        _manual_rounds = _new_rounds if _tcp_ok_any else 1
+        for _r in range(1, _manual_rounds + 1):
+            _plan.append((_TELECOM_TCP9_IP, "manual", _r, "primary"))
         _prev_ip = None
         for (_mip, _meth, _round, _group) in _plan:
             if time.time() > _m_deadline:
@@ -8868,7 +9199,10 @@ def probe_direct_connect(force=False, carrier_info=None):
                         else:
                             _stage = "tls"
                             _raw.settimeout(3.5)
-                            _tls = _BioDpiTlsSocket(_raw, _SSL_CTX_DPI, host, frag_profile=_meth)
+                            if _meth == "manual":
+                                _tls = _BioDpiTlsSocket(_raw, _SSL_CTX_DPI, host, manual_params=_manual_mp, use_manual=True)
+                            else:
+                                _tls = _BioDpiTlsSocket(_raw, _SSL_CTX_DPI, host, frag_profile=_meth)
                             _cert_ok, _cert = _probe_cert_info(_tls, host)
                             _stage = "http"
                             _tls.settimeout(3.0)
@@ -8903,6 +9237,8 @@ def probe_direct_connect(force=False, carrier_info=None):
                             "group": _group, "cert_ok": bool(_cert_ok), "cert": _cert,
                             "http_status": _http_status,
                             "ok": bool(_ok), "failed_stage": "" if _ok else _stage,
+                            "error_kind": _probe_error_kind(_err),
+                            "manual_params": (dict(_manual_mp) if _meth == "manual" else None),
                             "ms": _ms, "error": _err[:220],
                             "carrier_detected": _cinfo.get("carrier", ""),
                             "network_operator": _cinfo.get("network_operator", ""),
@@ -8928,8 +9264,10 @@ def probe_direct_connect(force=False, carrier_info=None):
                         "rounds": _PROBE_ROUNDS, "methods": _PROBE_METHODS, "carrier": carrier,
                         "primary_ips": list(_matrix_ips),
                         "new_methods": list(_PROBE_NEW_METHODS), "new_rounds": _PROBE_NEW_ROUNDS,
+                        "manual_method": "manual", "manual_rounds": _manual_rounds,
+                        "manual_params": dict(_manual_mp),
                         "gap_s": _PROBE_GAP_S, "budget_s": _PROBE_BUDGET_S,
-                        "methods_all": list(_PROBE_METHODS) + list(_PROBE_NEW_METHODS),
+                        "methods_all": list(_PROBE_METHODS) + list(_PROBE_NEW_METHODS) + ["manual"],
                         "secondary_ips": list(_PROBE_SECONDARY_IPS),
                         "secondary_methods": list(_PROBE_SECONDARY_METHODS),
                         "secondary_rounds": _PROBE_SECONDARY_ROUNDS,
@@ -9764,6 +10102,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     "custom_proxy": str(cfg.get("custom_proxy") or ""),
                     "network_label": str(cfg.get("network_label") or ""),
                     "best_combo": cfg.get("best_combo") or {},
+                    "manual_frag": _manual_frag_from_config(cfg),
                     "carrier": _resolve_carrier_label(cfg),
                     "real_connect": dict(_LAST_REAL_CONNECT),
                     "telecom_tcp9_first": _telecom_tcp9_first_combo(_resolve_carrier_label(cfg)),
@@ -9772,6 +10111,20 @@ class AppHandler(BaseHTTPRequestHandler):
                 })
             except Exception as exc:
                 return self.send_json({"error": str(exc)}, status=400)
+
+        if path == "/api/manual_frag_probe":
+            # v1.8.13 manual lab: one-shot probe of the CURRENT saved manual
+            # params (default 5 fresh connections to .40). Result is stored
+            # in _LAST_MANUAL_PROBE and appended to net_probe_stats.jsonl as
+            # method="manual" for /api/diagnostics.
+            _body = payload if isinstance(payload, dict) else {}
+            _ip_in = _body.get("ip") or ""
+            _rounds_in = _body.get("rounds") or 5
+            _cinfo_in = _body.get("carrier_info") if isinstance(_body.get("carrier_info"), dict) else None
+            try:
+                return self.send_json(probe_manual_frag(ip=str(_ip_in), carrier_info=_cinfo_in, rounds=_rounds_in))
+            except Exception as exc:
+                return self.send_json({"ok": False, "error": f"manual_frag_probe failed: {exc}", "endpoint": "/api/manual_frag_probe"}, status=500)
 
         if path == "/api/net_probe":
             # v1.8.9 fix: v1.8.8 frontend switched to POST (to carry
@@ -9981,6 +10334,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 "custom_proxy": str(ncfg.get("custom_proxy") or ""),
                 "network_label": str(ncfg.get("network_label") or ""),
                 "best_combo": ncfg.get("best_combo") or {},
+                "manual_frag": _manual_frag_from_config(ncfg),
                 "carrier": _resolve_carrier_label(ncfg),
                 "real_connect": dict(_LAST_REAL_CONNECT),
                 "telecom_tcp9_first": _telecom_tcp9_first_combo(_resolve_carrier_label(ncfg)),
@@ -9996,6 +10350,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 "dpi_bypass": bool(ncfg.get("dpi_bypass")),
                 "doh_url": str(ncfg.get("doh_url") or DEFAULT_CUSTOM_DOH_URL),
                 "custom_proxy": str(ncfg.get("custom_proxy") or ""),
+                "manual_frag": _manual_frag_from_config(ncfg),
                 "swr_enabled": bool(ncfg.get("swr_feed_cache", True)),
                 "config": ncfg,
             })
@@ -10021,6 +10376,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 "is_android": IS_ANDROID,
                 "system_proxy_active": bool(_get_system_proxy_opener() is not None),
                 "net_config": get_net_config(),
+                "manual_frag": _manual_frag_from_config(),
+                "manual_enabled": bool(_manual_frag_from_config().get("enabled")),
+                "manual_probe": dict(_LAST_MANUAL_PROBE),
                 "direct_connect": (_last_net_probe() or probe_direct_connect()),
                 "real_connect": dict(_LAST_REAL_CONNECT),
                 "telecom_tcp9_first": _telecom_tcp9_first_combo(),

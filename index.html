@@ -5157,7 +5157,7 @@
       <div class="feedback-modal-head">
         <div class="feedback-modal-title" id="appSettingsHeading">
           <span>Explorer Settings</span>
-          <span class="feedback-pill" id="settingsVerBadge">v1.8.16</span>
+          <span class="feedback-pill" id="settingsVerBadge">v1.8.17</span>
         </div>
         <button type="button" class="pbtn" id="closeAppSettingsBtn" title="Close">&times;</button>
       </div>
@@ -5325,6 +5325,7 @@
         <div id="prefAutoFragStatus" style="font-size:11.5px; color:var(--text-muted); line-height:1.55; white-space:pre-wrap;"></div>
         <div class="pref-row-inline" style="gap:6px; flex-wrap:wrap; align-items:center;">
           <button type="button" class="ui-btn" id="prefDeepFragBtn" style="height:30px; font-size:11.8px;">Deep test</button>
+          <button type="button" class="ui-btn" id="prefRealPathBtn" style="height:30px; font-size:11.8px;">Real-path check</button>
           <button type="button" class="ui-btn" id="prefDeepFragCancelBtn" style="height:30px; font-size:11.8px; display:none;">Cancel deep test</button>
         </div>
         <div id="prefDeepFragStatus" style="font-size:11.5px; color:var(--text-muted); line-height:1.55; white-space:pre-wrap;"></div>
@@ -5399,6 +5400,7 @@
             <button type="button" class="ui-btn" id="prefManualFragProbeBtn" style="height:30px; font-size:11.8px;">Probe current parameters (5 tries)</button>
           </div>
           <div id="prefManualFragStatus" style="font-size:11.5px; color:var(--text-muted); line-height:1.55; white-space:pre-wrap;"></div>
+          <div id="prefRealPathStatus" style="font-size:11.5px; color:var(--text-muted); line-height:1.55; white-space:pre-wrap;"></div>
         </div>
         <div class="pref-row-inline" style="gap:6px; flex-wrap:wrap; align-items:center;">
           <span style="font-size:12px; color:var(--text-muted);">Hembed IP pool:</span>
@@ -5448,7 +5450,7 @@
         <div class="pref-title">Updates &amp; Releases</div>
         <div class="pref-row-inline">
           <div style="font-size:12.5px; color:#d4d4df;" id="settingsUpdateStatusText">
-            Running <strong>v1.8.16</strong>
+            Running <strong>v1.8.17</strong>
           </div>
           <div style="display:flex; gap:6px; align-items:center;">
             <button type="button" class="ui-btn" id="manualCheckUpdateBtn" style="height:30px; font-size:12px;">Check for Updates</button>
@@ -7772,7 +7774,7 @@
     /* ======================================================================
        v1.7.1: PREFERENCES, SIDE DRAWER, SETTINGS, HISTORY, COLLECTIONS & UPDATES
        ====================================================================== */
-    let APP_VERSION = "1.8.16";
+    let APP_VERSION = "1.8.17";
     const GITHUB_RELEASES_URL = "https://github.com/Ultron20U/PH-Explorer/releases/latest";
     const WATCH_HISTORY_KEY = "phx_watch_history";
     const SEARCH_HISTORY_KEY = "phx_search_history";
@@ -7889,7 +7891,7 @@
       try {
         if (typeof lastAutoFragTest !== "undefined" && lastAutoFragTest && lastAutoFragTest.quick_failed && serverAlive) {
           const hintTxt = (typeof pheFragHintText === "function") ? pheFragHintText(lastAutoFragTest.failure_hint) : "";
-          bodyEl.textContent = pheT("Quick test did not connect — network/IP may be blocked; run Deep test") + (hintTxt ? " (" + hintTxt + ")" : "");
+          bodyEl.textContent = pheT("Quick test (fresh connections) did not connect — actual browsing may still work; run Deep test if needed") + (hintTxt ? " (" + hintTxt + ")" : "");
         }
       } catch (_) {}
       elOfflineAlert.classList.add("visible");
@@ -7976,6 +7978,15 @@
     PHE_ZH_DICT["Deep test"] = "深度检测";
     PHE_ZH_DICT["Cancel deep test"] = "取消深度检测";
     PHE_ZH_DICT["Quick test did not connect — network/IP may be blocked; run Deep test"] = "快速测试未连通，当前网络/IP 可能被拦截，需要深度检测";
+    PHE_ZH_DICT["Quick test (fresh connections) did not connect — actual browsing may still work; run Deep test if needed"] = "快速测试（新连接）未连通——实际浏览可能仍可用，必要时再跑深度检测";
+    PHE_ZH_DICT["Saved manual parameters only — manual is OFF, so browsing does not use them"] = "仅测保存的手动参数——手动开关关闭，实际浏览不走这组参数";
+    PHE_ZH_DICT["Real-path check"] = "真实路径自检";
+    PHE_ZH_DICT["Check via actual browsing path"] = "按真实浏览路径检测";
+    PHE_ZH_DICT["Checking via actual browsing path..."] = "正在按真实浏览路径检测…";
+    PHE_ZH_DICT["Real-path check failed"] = "真实路径自检失败";
+    PHE_ZH_DICT["Real-path check done"] = "真实路径自检完成";
+    PHE_ZH_DICT["reused connection"] = "复用连接";
+    PHE_ZH_DICT["fresh connection"] = "新建连接";
     PHE_ZH_DICT["TLS reset by DPI"] = "TLS 被重置（疑似 DPI 拦截）";
     PHE_ZH_DICT["TCP refused"] = "TCP 被拒";
     PHE_ZH_DICT["Timed out"] = "连接超时";
@@ -8054,6 +8065,7 @@
     let lastNetProbeResult = null;
     let lastProbeStatsResult = null;
     let lastRealConnect = null;
+    let lastRealConnectHistory = null;
     let lastTelecomTcp9First = null;
     async function pheRefreshProbeStats() {
       try {
@@ -8223,7 +8235,7 @@
       }
       if (st.quick_failed || (kind === "quick" && st.checked_at)) {
         const hintTxt = pheFragHintText(st.failure_hint);
-        return pheT("Quick test did not connect — network/IP may be blocked; run Deep test") + (hintTxt ? " (" + hintTxt + ")" : "");
+        return pheT("Quick test (fresh connections) did not connect — actual browsing may still work; run Deep test if needed") + (hintTxt ? " (" + hintTxt + ")" : "");
       }
       if (st.checked_at) return pheT("No method passed — using default rotation");
       return pheT("Not tested yet — will quick-test on startup");
@@ -8471,7 +8483,9 @@
           return;
         }
         lastManualProbeResult = data;
-        const lines = [pheManualFragSummaryText(data.manual_params || userPrefs.manualFrag) + " · " + targetIp + " · " + pheT("Success") + " " + data.success + "/" + data.rounds];
+        const lines = [];
+        if (data.manual_enabled === false || data.note === "saved_manual_params_only") lines.push(pheT("Saved manual parameters only — manual is OFF, so browsing does not use them"));
+        lines.push(pheManualFragSummaryText(data.manual_params || userPrefs.manualFrag) + " · " + targetIp + " · " + pheT("Success") + " " + data.success + "/" + data.rounds);
         (data.attempts || []).forEach((a, idx) => {
           const verdict = a.ok ? pheT("OK") : ((pheStageLabel(a.failed_stage) || a.failed_stage || "?") + (a.error_kind ? " · " + a.error_kind : ""));
           lines.push("#" + (idx + 1) + " · " + verdict + " · " + a.ms + "ms" + (a.http_status ? " · " + a.http_status : "") + (a.error ? " · " + a.error : ""));
@@ -8483,6 +8497,38 @@
         if (st) st.textContent = pheT("Manual probe failed") + " · " + (isAbort ? pheT("Probe timed out") : String((err && err.message) || err));
       } finally {
         if (timer) clearTimeout(timer);
+      }
+    });
+    /* Real-path check (v1.8.17): fetch via ka_fetch_bytes with a fresh
+       connection, mirroring actual browsing (rotation + retries). */
+    let lastRealPathResult = null;
+    document.addEventListener("click", async (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("#prefRealPathBtn") : null;
+      if (!btn) return;
+      const st = document.getElementById("prefRealPathStatus");
+      if (st) st.textContent = pheT("Checking via actual browsing path...");
+      try {
+        const resp = await fetch(apiUrl("/api/real_path_probe"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rounds: 2 }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          if (st) st.textContent = pheT("Real-path check failed") + " · /api/real_path_probe · HTTP " + resp.status + ((data && data.error) ? " · " + data.error : "");
+          return;
+        }
+        lastRealPathResult = data;
+        const lines = [pheT("Real-path check") + " · " + pheT("Success") + " " + data.success + "/" + data.rounds + (data.duration_ms ? " · " + data.duration_ms + "ms" : "")];
+        (data.attempts || []).forEach((a, idx) => {
+          const verdict = a.ok ? pheT("OK") : ((pheStageLabel(a.failed_stage) || a.failed_stage || "?") + (a.error_kind ? " · " + a.error_kind : "") + (a.error ? " · " + a.error : ""));
+          const connTxt = a.ok ? (" · " + (a.reused ? pheT("reused connection") : pheT("fresh connection")) + (a.ip ? " · " + a.ip : "") + (a.method !== null && a.method !== undefined ? " · " + pheMethodLabel(a.method) : "") + (a.http_status ? " · HTTP " + a.http_status : "")) : "";
+          lines.push("#" + (idx + 1) + " · " + verdict + " · " + a.ms + "ms" + connTxt);
+        });
+        if (st) st.textContent = lines.join("\n");
+        showAppToast(pheT("Real-path check done") + ": " + data.success + "/" + data.rounds);
+      } catch (err) {
+        if (st) st.textContent = pheT("Real-path check failed") + " · " + String((err && err.message) || err);
       }
     });
     let lastHembedResult = null;
@@ -9134,6 +9180,8 @@
           quick_frag_test: (typeof lastQuickFragTest !== "undefined" && lastQuickFragTest) ? lastQuickFragTest : "not run yet",
           deep_frag_test: (typeof lastDeepFragTest !== "undefined" && lastDeepFragTest) ? lastDeepFragTest : "not run yet",
           real_connect: (typeof lastRealConnect !== "undefined" && lastRealConnect) ? lastRealConnect : null,
+          real_connect_history: (typeof lastRealConnectHistory !== "undefined" && lastRealConnectHistory) ? lastRealConnectHistory : null,
+          real_path_check: (typeof lastRealPathResult !== "undefined" && lastRealPathResult) ? lastRealPathResult : null,
           telecom_tcp9_first: (typeof lastTelecomTcp9First !== "undefined" && lastTelecomTcp9First) ? lastTelecomTcp9First : null,
         },
         net_probe: lastNetProbeResult
@@ -13601,6 +13649,7 @@
         if (typeof data.network_label === "string") userPrefs.networkLabel = data.network_label;
         if (data.manual_frag && typeof data.manual_frag === "object" && typeof pheNormalizeManualFrag === "function") userPrefs.manualFrag = pheNormalizeManualFrag(data.manual_frag);
         if (data.real_connect && typeof data.real_connect === "object") lastRealConnect = data.real_connect;
+        if (Array.isArray(data.real_connect_history)) lastRealConnectHistory = data.real_connect_history;
         if (data.telecom_tcp9_first) lastTelecomTcp9First = data.telecom_tcp9_first;
         if (typeof data.auto_frag_enabled === "boolean") userPrefs.autoFragEnabled = data.auto_frag_enabled;
         if (typeof pheStoreAutoFragState === "function") pheStoreAutoFragState(data);
@@ -13907,6 +13956,8 @@
             if (typeof dj.net_config.network_label === "string") userPrefs.networkLabel = dj.net_config.network_label;
           }
           if (dj && dj.real_connect && typeof dj.real_connect === "object") lastRealConnect = dj.real_connect;
+          if (Array.isArray(dj.real_connect_history)) lastRealConnectHistory = dj.real_connect_history;
+          if (dj.real_path_check && typeof dj.real_path_check === "object" && dj.real_path_check.checked_at && typeof lastRealPathResult !== "undefined" && !lastRealPathResult) lastRealPathResult = dj.real_path_check;
           if (dj && dj.telecom_tcp9_first) lastTelecomTcp9First = dj.telecom_tcp9_first;
         }
       } catch (_) {}

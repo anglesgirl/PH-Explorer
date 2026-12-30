@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "8765"))
-APP_VERSION = "1.8.16"
+APP_VERSION = "1.8.17"
 DEFAULT_CUSTOM_DOH_URL = "https://82sew1c85i.cloudflare-gateway.com/dns-query"
 GITHUB_REPO = "Ultron20U/PH-Explorer"
 GITHUB_LATEST_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -842,15 +842,72 @@ _PORNHUB_FALLBACK_IPS = ["66.254.114.40"]
 
 # v1.8.11: last successful real-path connection (ip + frag/tcp method used).
 # Surfaced in diagnostics so a shared file shows whether tcp#9 actually
-# carried the homepage load. In-memory only, updated on each new connect.
-_LAST_REAL_CONNECT = {"ip": "", "method": None, "ts": 0}
+# carried the homepage load. In-memory only.
+# v1.8.17: recorded on HTTP<400 success (not at TLS handshake), keeps a
+# short history with reused/new + host + status, and tallies real pornhub
+# successes per carrier so >=2 can promote best_combo (source=real).
+_LAST_REAL_CONNECT = {"ip": "", "method": None, "ts": 0, "host": "", "reused": False, "http_status": 0}
+_LAST_REAL_CONNECT_HISTORY = []
+_REAL_SUCCESS_COUNTS = {}  # carrier -> {(ip, method): n}, pornhub hosts only
+_REAL_SUCCESS_LOCK = threading.Lock()
 
 
-def _note_real_connect(ip, method):
+def _note_real_connect(ip, method, host="", reused=False, http_status=0):
     try:
-        _LAST_REAL_CONNECT["ip"] = str(ip or "")
-        _LAST_REAL_CONNECT["method"] = method
-        _LAST_REAL_CONNECT["ts"] = int(time.time())
+        _entry = {"ip": str(ip or ""), "method": method, "ts": int(time.time()),
+                  "host": str(host or ""), "reused": bool(reused),
+                  "http_status": int(http_status or 0)}
+        _LAST_REAL_CONNECT.update(_entry)
+        _LAST_REAL_CONNECT_HISTORY.append(_entry)
+        if len(_LAST_REAL_CONNECT_HISTORY) > 20:
+            del _LAST_REAL_CONNECT_HISTORY[:-20]
+    except Exception:
+        pass
+
+
+def _note_real_http_success(host, ip, method):
+    """v1.8.17: tally one real HTTP<400 fetch on a pornhub.com host.
+    At >=2 successes for the same (ip, method) under this carrier, promote
+    it to best_combo(source='real'). Skips the write when the combo is
+    unchanged or a fresh quick/deep winner exists (set_net_config clears
+    the keep-alive pool, so promoting on every fetch would be harmful).
+    phncdn/media hosts never reach here: they are reachability-only."""
+    _h = str(host or "").strip().lower()
+    if _h not in ("pornhub.com", "www.pornhub.com"):
+        return
+    if not ip or method is None:
+        return
+    try:
+        carrier = str(_resolve_carrier_label())
+    except Exception:
+        carrier = "unknown"
+    try:
+        with _REAL_SUCCESS_LOCK:
+            _bucket = _REAL_SUCCESS_COUNTS.setdefault(carrier, {})
+            _key = (str(ip), method)
+            _bucket[_key] = _bucket.get(_key, 0) + 1
+            _n = _bucket[_key]
+        if _n < 2:
+            return
+        try:
+            cfg = get_net_config()
+            bc = dict(cfg.get("best_combo") or {})
+            cur = bc.get(carrier) or {}
+            if str(cur.get("ip") or "") == str(ip) and cur.get("method") == method:
+                return
+            if (str(cur.get("source") or "") in ("quick", "deep")
+                    and int(cur.get("ts") or 0)
+                    and (time.time() - int(cur.get("ts") or 0)) < _AUTO_FRAG_TTL_S):
+                return
+            bc[carrier] = {"ip": str(ip), "method": method, "ts": int(time.time()),
+                           "success": int(_n), "total": int(_n), "source": "real"}
+            set_net_config({"best_combo": bc})
+        except Exception:
+            pass
+        try:
+            _AUTO_FRAG_FAIL_COUNTS[carrier] = 0
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -1295,7 +1352,6 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                         self._resolved_ip = _mip
                         self._connect_ip = _mip
                         self._connect_method = getattr(self.sock, "profile_used", None)
-                        _note_real_connect(_mip, self._connect_method)
                         return
                     except Exception as _mex:
                         last_exc = _mex
@@ -1323,7 +1379,6 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                 self._resolved_ip = _pip
                 self._connect_ip = _pip
                 self._connect_method = _pmethod
-                _note_real_connect(_pip, _pmethod)
                 _AUTO_FRAG_FAIL_COUNTS[_auto_key] = 0
                 return
             except Exception as _pex:
@@ -1357,7 +1412,6 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                     self._resolved_ip = ip
                     self._connect_ip = ip
                     self._connect_method = getattr(self.sock, "profile_used", None)
-                    _note_real_connect(ip, self._connect_method)
                     return
                 except ssl.SSLError as exc:
                     last_exc = exc
@@ -1392,7 +1446,6 @@ class _DohHTTPSConnection(http.client.HTTPSConnection):
                 self._resolved_ip = ip
                 self._connect_ip = ip
                 self._connect_method = -1
-                _note_real_connect(ip, -1)
                 return
             except Exception as exc:
                 last_exc = exc
@@ -1701,6 +1754,19 @@ def ka_fetch_bytes(url, headers=None, timeout=12, retries=2, cookie_session=None
                     _ka_checkin(scheme, host, port, conn)
                 else:
                     conn.close()
+                # v1.8.17: record the connection that actually carried an
+                # HTTP<400 response (reused vs fresh, host, status) and,
+                # for pornhub.com hosts only, tally it toward best_combo
+                # promotion (source=real at >=2). Media/CDN hosts are
+                # reachability-only and never promoted.
+                if resp_status < 400:
+                    try:
+                        _cip = str(getattr(conn, "_connect_ip", "") or "")
+                        _cmeth = getattr(conn, "_connect_method", None)
+                        _note_real_connect(_cip, _cmeth, host=host, reused=bool(was_reused), http_status=int(resp_status or 0))
+                        _note_real_http_success(host, _cip, _cmeth)
+                    except Exception:
+                        pass
                 last_exc = None
                 break
             except Exception as exc:
@@ -8135,6 +8201,7 @@ _LAST_MANUAL_PROBE = {"ts": 0, "params": None, "ip": "", "carrier": "", "attempt
 # ~90s) runs only when the user taps the deep-test button after a quick
 # failure. Quick failures never write the 30-min negative cache, so Retry /
 # a real-path fail streak can trigger a fresh quick round right away.
+_LAST_REAL_PATH_CHECK = {"ts": 0, "carrier": "", "rounds": 0, "success": 0, "attempts": [], "checked_at": 0, "duration_ms": 0}
 _LAST_AUTO_FRAG_TEST = {"ts": 0, "carrier": "", "enabled": True, "running": False,
                         "results": [], "selected": None, "checked_at": 0,
                         "kind": "", "reason": "", "duration_ms": 0,
@@ -8587,6 +8654,8 @@ def _preferred_combo_for_carrier(carrier=None):
                 return ip, method
             if str(bc.get("source") or "") == "deep" and _tot >= 3 and _succ >= 2 and _succ * 3 >= _tot * 2:
                 return ip, method
+            if str(bc.get("source") or "") == "real" and _succ >= 2 and _tot >= 2:
+                return ip, method
             # Require corroboration: >=2 successes for this combo under this carrier.
             agg = _aggregate_probe_stats(carrier=c)
             for g in agg.get("groups", []):
@@ -8743,6 +8812,7 @@ def probe_manual_frag(ip="", carrier_info=None, rounds=5):
     return {"ok": _ok_n > 0, "version": APP_VERSION, "ip": _ip, "carrier": carrier,
             "carrier_info": _cinfo, "manual_params": dict(mp),
             "manual_enabled": bool(mp.get("enabled")),
+            "note": ("saved_manual_params_only" if not mp.get("enabled") else "manual_enabled_first_priority"),
             "rounds": _rounds, "success": _ok_n,
             "success_rate": round(_ok_n / _rounds, 4) if _rounds else 0,
             "attempts": attempts,
@@ -8922,6 +8992,73 @@ def _frag_round_run(kind, carrier=None, reason="startup", cancel_flag=None):
         store["running"] = False
         _frag_round_remember(carrier_key, kind, selected, results, _checked, reason, _dur, _hint)
     return _auto_frag_state_for(carrier_key)
+
+
+def _clear_ka_pool_for_host(host):
+    """Drop pooled keep-alive connections for one host so the next fetch
+    must build a fresh connection through the real connect() path."""
+    try:
+        with _KA_POOL_LOCK:
+            for _k in list(_KA_POOL.keys()):
+                if len(_k) > 1 and _k[1] == host:
+                    for _ts, _c in _KA_POOL.pop(_k, []):
+                        try:
+                            _c.close()
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+
+
+def probe_real_path(rounds=2):
+    """v1.8.17 real-path self-check: fetch the real homepage through
+    ka_fetch_bytes (manual -> best_combo -> frag rotation -> plain, with
+    its own retries), forcing a fresh connection each round. This mirrors
+    actual browsing, unlike the fixed-method fresh probes. Never raises."""
+    global _LAST_REAL_PATH_CHECK
+    try:
+        _rounds = min(3, max(1, int(rounds or 2)))
+    except Exception:
+        _rounds = 2
+    _t0 = time.time()
+    try:
+        carrier = str(_resolve_carrier_label())
+    except Exception:
+        carrier = "unknown"
+    attempts = []
+    for _r in range(1, _rounds + 1):
+        if time.time() - _t0 > 45.0:
+            break
+        if _r > 1:
+            time.sleep(0.3)
+        _clear_ka_pool_for_host("www.pornhub.com")
+        _a0 = time.time()
+        _ok = False; _err = ""; _status = 0
+        try:
+            ka_fetch_bytes("https://www.pornhub.com/", timeout=8, retries=1)
+            _ok = True
+        except Exception as _exc:
+            _err = _probe_err_text(_exc)
+        _after = dict(_LAST_REAL_CONNECT)
+        if _ok:
+            try:
+                _status = int(_after.get("http_status") or 0)
+            except Exception:
+                _status = 0
+        attempts.append({"round": _r, "ok": bool(_ok),
+                         "ip": str(_after.get("ip") or "") if _ok else "",
+                         "method": _after.get("method") if _ok else None,
+                         "reused": bool(_after.get("reused")) if _ok else False,
+                         "http_status": _status,
+                         "ms": int((time.time() - _a0) * 1000),
+                         "error": _err[:220], "error_kind": _probe_error_kind(_err) if not _ok else "",
+                         "url": "https://www.pornhub.com/"})
+    _succ = sum(1 for a in attempts if a.get("ok"))
+    _res = {"ts": int(time.time()), "checked_at": int(time.time()), "carrier": carrier,
+            "rounds": len(attempts), "success": _succ, "attempts": attempts,
+            "duration_ms": int((time.time() - _t0) * 1000)}
+    _LAST_REAL_PATH_CHECK = dict(_res)
+    return _res
 
 
 def _auto_frag_run(carrier=None, reason="startup"):
@@ -10654,6 +10791,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     "manual_frag": _manual_frag_from_config(cfg),
                     "carrier": _resolve_carrier_label(cfg),
                     "real_connect": dict(_LAST_REAL_CONNECT),
+                    "real_connect_history": list(_LAST_REAL_CONNECT_HISTORY),
                     "telecom_tcp9_first": _telecom_tcp9_first_combo(_resolve_carrier_label(cfg)),
                     "swr_enabled": bool(cfg.get("swr_feed_cache", True)),
                     "config": cfg,
@@ -10674,6 +10812,16 @@ class AppHandler(BaseHTTPRequestHandler):
                 return self.send_json(probe_manual_frag(ip=str(_ip_in), carrier_info=_cinfo_in, rounds=_rounds_in))
             except Exception as exc:
                 return self.send_json({"ok": False, "error": f"manual_frag_probe failed: {exc}", "endpoint": "/api/manual_frag_probe"}, status=500)
+
+        if path == "/api/real_path_probe":
+            # v1.8.17 real-path self-check: fetch via ka_fetch_bytes with a
+            # fresh connection, mirroring actual browsing (rotation + retries).
+            _body = payload if isinstance(payload, dict) else {}
+            _rounds_in = _body.get("rounds") or 2
+            try:
+                return self.send_json(probe_real_path(rounds=_rounds_in))
+            except Exception as exc:
+                return self.send_json({"ok": False, "error": f"real_path_probe failed: {exc}", "endpoint": "/api/real_path_probe"}, status=500)
 
         if path == "/api/deep_frag_test":
             # v1.8.16: explicit user-triggered DEEP round (button only).
@@ -10904,6 +11052,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 "manual_frag": _manual_frag_from_config(ncfg),
                 "carrier": _resolve_carrier_label(ncfg),
                 "real_connect": dict(_LAST_REAL_CONNECT),
+                "real_connect_history": list(_LAST_REAL_CONNECT_HISTORY),
                 "telecom_tcp9_first": _telecom_tcp9_first_combo(_resolve_carrier_label(ncfg)),
                 "swr_enabled": bool(ncfg.get("swr_feed_cache", True)),
                 "net_config": ncfg,
@@ -10955,6 +11104,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 "deep_frag_test": _auto_frag_state_for().get("deep_test"),
                 "direct_connect": (_last_net_probe() or probe_direct_connect()),
                 "real_connect": dict(_LAST_REAL_CONNECT),
+                "real_connect_history": list(_LAST_REAL_CONNECT_HISTORY),
+                "real_path_check": dict(_LAST_REAL_PATH_CHECK),
+                "real_success_counts": {str(k): {str(_ik): int(_iv) for _ik, _iv in v.items()} for k, v in _REAL_SUCCESS_COUNTS.items()},
                 "telecom_tcp9_first": _telecom_tcp9_first_combo(),
                 "ai_available": ai_tools_ready(),
                 "ai_modes": available_ai_modes(),
